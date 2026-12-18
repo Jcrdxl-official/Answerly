@@ -119,6 +119,8 @@ Entries are grouped by account and conversation: the conversation key is based o
 
 An API key can view and manage its account's history. A valid device key can access history across accounts so the Android client can show the complete device history.
 
+API-key history is restricted to rows with that exact account ID. Older unowned history rows are not exposed to or claimed by API accounts; they remain available through device-key history access.
+
 ### `GET /v1/history?limit=100&offset=0`
 
 Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a device key (`X-Device-Key`).

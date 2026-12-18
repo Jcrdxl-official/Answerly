@@ -112,18 +112,13 @@ class HistoryStore:
         response_json = json.dumps(response_content, ensure_ascii=False)
         with self._lock:
             existing = self._conn.execute(
-                "SELECT id FROM chat_history WHERE conversation_key = ? ORDER BY updated_at DESC LIMIT 1",
-                (key,),
+                """
+                SELECT id FROM chat_history
+                WHERE conversation_key = ? AND account_id IS ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (key, account_id),
             ).fetchone()
-            if existing is None and account_id is not None:
-                existing = self._conn.execute(
-                    """
-                    SELECT id FROM chat_history
-                    WHERE conversation_key = ? AND account_id IS NULL
-                    ORDER BY updated_at DESC LIMIT 1
-                    """,
-                    (base_key,),
-                ).fetchone()
             if existing is not None:
                 entry_id = existing["id"]
                 self._conn.execute(
@@ -173,16 +168,30 @@ class HistoryStore:
                         account_name,
                     ),
                 )
-            self._conn.execute(
-                """
-                DELETE FROM chat_history WHERE id NOT IN (
-                    SELECT id FROM chat_history ORDER BY updated_at DESC, rowid DESC LIMIT ?
+            if account_id is None:
+                self._conn.execute(
+                    """
+                    DELETE FROM chat_history WHERE id NOT IN (
+                        SELECT id FROM chat_history
+                        ORDER BY updated_at DESC, rowid DESC LIMIT ?
+                    )
+                    """,
+                    (self._limit,),
                 )
-                """,
-                (self._limit,),
-            )
+            else:
+                self._conn.execute(
+                    """
+                    DELETE FROM chat_history
+                    WHERE account_id = ? AND id NOT IN (
+                        SELECT id FROM chat_history
+                        WHERE account_id = ?
+                        ORDER BY updated_at DESC, rowid DESC LIMIT ?
+                    )
+                    """,
+                    (account_id, account_id, self._limit),
+                )
             self._conn.commit()
-        entry = self.get(entry_id)
+        entry = self.get(entry_id, account_id=account_id)
         assert entry is not None
         return entry
 
@@ -206,7 +215,7 @@ class HistoryStore:
                 rows = self._conn.execute(
                     """
                     SELECT * FROM chat_history
-                    WHERE account_id = ? OR account_id IS NULL
+                    WHERE account_id = ?
                     ORDER BY updated_at DESC, rowid DESC
                     LIMIT ? OFFSET ?
                     """,
@@ -222,7 +231,7 @@ class HistoryStore:
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    "SELECT * FROM chat_history WHERE id = ? AND (account_id = ? OR account_id IS NULL)",
+                    "SELECT * FROM chat_history WHERE id = ? AND account_id = ?",
                     (entry_id, account_id),
                 ).fetchone()
         return self._row(row) if row is not None else None
@@ -235,7 +244,7 @@ class HistoryStore:
                 )
             else:
                 cursor = self._conn.execute(
-                    "DELETE FROM chat_history WHERE id = ? AND (account_id = ? OR account_id IS NULL)",
+                    "DELETE FROM chat_history WHERE id = ? AND account_id = ?",
                     (entry_id, account_id),
                 )
             self._conn.commit()
@@ -247,7 +256,7 @@ class HistoryStore:
                 cursor = self._conn.execute("DELETE FROM chat_history")
             else:
                 cursor = self._conn.execute(
-                    "DELETE FROM chat_history WHERE account_id = ? OR account_id IS NULL",
+                    "DELETE FROM chat_history WHERE account_id = ?",
                     (account_id,),
                 )
             self._conn.commit()

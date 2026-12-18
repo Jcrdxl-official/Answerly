@@ -13,7 +13,7 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 
 ## 聊天记录
 
-服务端会把每次完成的模型请求写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改，最多保留 `RELAY_HISTORY_LIMIT` 条，默认 500）。
+服务端会把每次完成的模型请求写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改；`RELAY_HISTORY_LIMIT` 默认 500，API 账号按账号分别限制条数，避免一个账号的记录淘汰其他账号的记录）。
 
 同一个账号下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。因此历史列表里一个对话只出现一次。用 API Key 访问时，记录按账号隔离；设备密钥访问历史接口时可查看所有账号的记录。
 
@@ -130,7 +130,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `RELAY_DEVICE_KEYS` | 空 | 可选的旧版设备密钥引导导入，格式 `id:key`，逗号分隔；同 ID 的数据库凭据优先 |
 | `RELAY_TASK_TIMEOUT_SECONDS` | `120` | 单个任务等待人工回答的超时秒数 |
 | `RELAY_HISTORY_DB` | `data/history.db` | SQLite 历史库路径 |
-| `RELAY_HISTORY_LIMIT` | `500` | 历史记录最大保留条数 |
+| `RELAY_HISTORY_LIMIT` | `500` | 每个 API 账号的历史记录最大保留条数 |
 | `RELAY_ADMIN_USERNAME` | `admin` | 管理页面登录用户名 |
 | `RELAY_ADMIN_PASSWORD` | `dev-admin-password` | 管理页面登录密码；生产环境必须设置强密码 |
 | `RELAY_ADMIN_SESSION_SECONDS` | `86400` | 管理员登录会话有效秒数 |

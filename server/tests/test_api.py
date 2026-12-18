@@ -14,6 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 from app import main
 from app.accounts import AccountStore
 from app.devices import DeviceStore
+from app.history import HistoryStore
 from app.tasks import TaskManager
 
 
@@ -383,3 +384,88 @@ async def test_offline_auto_reply_returns_without_device() -> None:
         1,
     )
     assert result["content"] == "服务暂时离线，请稍后再试"
+
+
+def test_history_endpoints_isolate_api_accounts_and_preserve_device_view(
+    client: TestClient,
+) -> None:
+    history = main.history
+    history.clear()
+    accounts = main.accounts
+    account_a = accounts.find_by_key("test-api-key")
+    account_b, _ = accounts.create(
+        name="other-account",
+        device_ids=["other-device"],
+        api_key="other-api-key",
+    )
+    account_a_headers = headers()
+    account_b_headers = {"Authorization": "Bearer other-api-key"}
+    device_key_headers = device_headers()
+
+    account_a_entries = [
+        history.add(
+            model="answerly",
+            request_messages=[{"role": "user", "content": f"account a {index}"}],
+            response_content=f"a{index}",
+            account_id=account_a.id,
+        )
+        for index in range(2)
+    ]
+    account_b_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "account b"}],
+        response_content="b",
+        account_id=account_b.id,
+    )
+    unowned_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "unowned"}],
+        response_content="legacy",
+    )
+
+    account_a_listing = client.get("/v1/history", headers=account_a_headers).json()["data"]
+    account_b_listing = client.get("/v1/history", headers=account_b_headers).json()["data"]
+    assert {item["id"] for item in account_a_listing} == {
+        item["id"] for item in account_a_entries
+    }
+    assert {item["id"] for item in account_b_listing} == {account_b_entry["id"]}
+    paged = client.get(
+        "/v1/history?limit=1&offset=1",
+        headers=account_a_headers,
+    ).json()["data"]
+    assert len(paged) == 1
+    assert paged[0]["id"] == account_a_listing[1]["id"]
+
+    protected_entries = [
+        (account_a_headers, account_b_entry),
+        *((account_b_headers, entry) for entry in account_a_entries),
+        (account_a_headers, unowned_entry),
+        (account_b_headers, unowned_entry),
+    ]
+    for api_headers, protected_entry in protected_entries:
+        assert client.get(
+            f"/v1/history/{protected_entry['id']}",
+            headers=api_headers,
+        ).status_code == 404
+        assert client.delete(
+            f"/v1/history/{protected_entry['id']}",
+            headers=api_headers,
+        ).status_code == 404
+
+    cleared_b = client.delete("/v1/history", headers=account_b_headers)
+    assert cleared_b.json()["removed"] == 1
+    assert all(
+        history.get(entry["id"], account_id=account_a.id) is not None
+        for entry in account_a_entries
+    )
+    assert history.get(unowned_entry["id"], account_id=None) is not None
+
+    cleared_a = client.delete("/v1/history", headers=account_a_headers)
+    assert cleared_a.json()["removed"] == 2
+    assert history.get(unowned_entry["id"], account_id=None) is not None
+
+    device_listing = client.get("/v1/history", headers=device_key_headers).json()["data"]
+    assert {item["id"] for item in device_listing} == {unowned_entry["id"]}
+    device_clear = client.delete("/v1/history", headers=device_key_headers)
+    assert device_clear.json()["removed"] == 1
+    assert history.list() == []
