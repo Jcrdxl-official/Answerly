@@ -1,6 +1,6 @@
 # Answerly
 
-Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求，服务端通过 WebSocket 把请求转给已认证的 Android 客户端，用户手动输入回答后再返回兼容 OpenAI 的响应。服务端支持多个 API 账号，每个账号可使用独立的模型名和聊天记录。
+Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求，服务端通过 WebSocket 把请求转给已认证的 Android 客户端，用户手动输入回答后再返回兼容 OpenAI 的响应。服务端支持多个 API 账号，每个账号可独立配置获准使用的设备模型；聊天记录按服务端 `device_id` 隔离，同一设备下的不同 API 账号共享历史，不同设备之间相互隔离。
 
 > 本项目通过 **GitHub Copilot** 构建（服务端、Android 客户端、协议文档与测试均由 Copilot 生成并迭代）。
 
@@ -18,11 +18,11 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 同一个 `device_id` 下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。不同 API 账号只要获准使用同一个设备 ID，就会共享该设备的历史；不同设备 ID 之间相互隔离。API Key 必须显式选择一个已分配给该账号的 `device_id`；设备密钥的历史范围由该密钥认证出的设备 ID 决定。
 
 - `GET /v1/history?device_id=android-1&limit=100&offset=0`：列出记录（API Key 必须提供获授权的 `device_id`；设备密钥可省略）
-- `GET /v1/history/{id}`：查看单条（API Key 同样提供 `device_id`）
-- `DELETE /v1/history/{id}`：删除该设备的一条记录
-- `DELETE /v1/history?device_id=android-1`：清空指定设备的记录；设备密钥可省略 `device_id`
+- `GET /v1/history/{id}`：查看单条（API Key 同样需提供 `device_id`；设备密钥可省略）
+- `DELETE /v1/history/{id}`：删除该设备的一条记录（API Key 需提供 `device_id`；设备密钥可省略）
+- `DELETE /v1/history?device_id=android-1`：清空指定设备的记录（API Key 需提供 `device_id`；设备密钥可省略）
 
-Android 客户端的“聊天”页使用设备密钥访问，服务端从密钥推导设备 ID；点击卡片进入只读聊天页，删除和清空操作只影响该设备的记录。已有记录若含 `device_id`，无需复制或改写即可按该 ID 访问；`device_id` 为空的旧记录保持未归属，不会被自动猜测分配。
+Android 客户端的“聊天”页使用设备密钥访问，服务端从密钥推导设备 ID；点击卡片进入只读聊天页，删除和清空操作只影响该设备的记录。已有记录若含 `device_id`，无需复制或改写即可按该 ID 访问；`device_id` 为空的旧记录保持未归属，不会被自动猜测分配。需要归并旧记录时，应先备份数据库再显式迁移；当前生产库已将原 `device_id` 为空的 3 条旧记录归入 `QQ`，原有 `android-1` 的 7 条记录保持不变。
 
 ## API 账号管理
 
@@ -165,7 +165,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-测试覆盖模型授权、API Key 鉴权、设备 WebSocket 认证、密钥轮换、定向任务投递、离线排队、端到端回答和任务超时。
+测试覆盖模型授权、API Key 与设备密钥历史鉴权、按 `device_id` 的历史隔离与合并、设备 WebSocket 认证、密钥轮换、定向任务投递、离线排队、端到端回答和任务超时。
 
 ## 下载
 
