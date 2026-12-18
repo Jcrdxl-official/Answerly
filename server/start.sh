@@ -14,6 +14,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
+if [[ -f ".answerly-runtime.env" ]]; then
+  set -a
+  source ".answerly-runtime.env"
+  set +a
+fi
 
 HOST="${RELAY_HOST:-0.0.0.0}"
 PORT="${RELAY_PORT:-8000}"
@@ -21,9 +26,11 @@ VENV_DIR="${RELAY_VENV:-.venv}"
 PID_FILE=".server.pid"
 LOG_FILE="server.log"
 
-# Default credentials. Override these in production.
-export RELAY_API_KEYS="${RELAY_API_KEYS:-dev-api-key}"
-export RELAY_DEVICE_KEYS="${RELAY_DEVICE_KEYS:-android-1:dev-device-key}"
+# Require runtime credentials instead of falling back to development defaults.
+: "${RELAY_API_KEYS:?Set RELAY_API_KEYS in .answerly-runtime.env}"
+export RELAY_API_KEYS
+: "${RELAY_DEVICE_KEYS:?Set RELAY_DEVICE_KEYS in .answerly-runtime.env}"
+export RELAY_DEVICE_KEYS
 export RELAY_DEVICE_IDS="${RELAY_DEVICE_IDS:-android-1}"
 export RELAY_TASK_TIMEOUT_SECONDS="${RELAY_TASK_TIMEOUT_SECONDS:-120}"
 export RELAY_HISTORY_DB="${RELAY_HISTORY_DB:-data/history.db}"

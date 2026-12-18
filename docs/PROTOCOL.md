@@ -5,6 +5,7 @@
 ### `GET /v1/models`
 
 Requires `Authorization: Bearer <api-key>` or `X-API-Key: <api-key>`.
+Each API key is associated with one account and model name, so this endpoint returns the model available to that key.
 
 Response:
 
@@ -13,7 +14,7 @@ Response:
   "object": "list",
   "data": [
     {
-      "id": "answerly",
+      "id": "account-model",
       "object": "model",
       "created": 0,
       "owned_by": "answerly"
@@ -24,9 +25,13 @@ Response:
 
 ### `POST /v1/chat/completions`
 
-The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
+The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. The `model` must match the model associated with the API key. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
 
 The server keeps each HTTP request as an independent queued task. If no device is connected when a request arrives, the request remains queued and waits for a device to connect. The request waits until its task is claimed and answered, or until `RELAY_TASK_TIMEOUT_SECONDS` is reached (HTTP 504). If a device disconnects after claiming a task, that task returns to the waiting list when a device reconnects.
+
+### API account administration
+
+The `/admin` page is protected by the administrator username and password configured with `RELAY_ADMIN_USERNAME` and `RELAY_ADMIN_PASSWORD`. It can create, edit, enable/disable, delete, and regenerate API account keys. Account keys are shown when created or regenerated; keep them private and configure strong administrator credentials in production.
 
 ## Device WebSocket
 
@@ -108,7 +113,9 @@ The server accepts JPEG, PNG, and WebP images, up to 5 images per reply, 10 MB p
 
 Every completed request (manual answer or offline auto-reply) is persisted in SQLite.
 
-Entries are grouped by conversation: the `conversation_key` is the SHA-256 of the first `user` message text, so follow-up requests in the same conversation update the existing row (its `messages` and `response` are replaced with the newest values) instead of creating a new one. The list is ordered by `updated_at` descending.
+Entries are grouped by account and conversation: the conversation key is based on the SHA-256 of the first `user` message text, and each API account has its own conversation namespace. Follow-up requests in the same account and conversation update the existing row (its `messages` and `response` are replaced with the newest values) instead of creating a new one. The list is ordered by `updated_at` descending.
+
+An API key can view and manage its account's history. A valid device key can access history across accounts so the Android client can show the complete device history.
 
 ### `GET /v1/history?limit=100&offset=0`
 

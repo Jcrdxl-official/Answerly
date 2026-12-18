@@ -30,6 +30,8 @@ class TaskTimedOut(TaskError):
 @dataclass
 class QueuedTask:
     task_id: str
+    account_id: str | None
+    account_name: str | None
     model: str
     messages: list[dict[str, Any]]
     created: int
@@ -98,12 +100,16 @@ class TaskManager:
                 finish_reason=automatic.get("finish_reason", "stop"),
                 source="auto_reply",
                 device_id=None,
+                account_id=payload.get("account_id"),
+                account_name=payload.get("account_name"),
             )
             return automatic
         async with self._lock:
             task_id = str(uuid.uuid4())
             task = QueuedTask(
                 task_id=task_id,
+                account_id=payload.get("account_id"),
+                account_name=payload.get("account_name"),
                 model=payload["model"],
                 messages=payload["messages"],
                 created=int(time.time()),
@@ -131,6 +137,8 @@ class TaskManager:
         finish_reason: str,
         source: str,
         device_id: str | None,
+        account_id: str | None,
+        account_name: str | None,
     ) -> None:
         if self._history is None:
             return
@@ -143,6 +151,8 @@ class TaskManager:
                 finish_reason=finish_reason,
                 source=source,
                 device_id=device_id,
+                account_id=account_id,
+                account_name=account_name,
             )
         except Exception:
             pass
@@ -187,6 +197,8 @@ class TaskManager:
                 finish_reason=result.get("finish_reason", "stop"),
                 source="manual",
                 device_id=device_id,
+                account_id=task.account_id,
+                account_name=task.account_name,
             )
             self._tasks.pop(task_id, None)
             return True
@@ -206,28 +218,33 @@ class TaskManager:
             self._tasks.pop(task_id, None)
             return True
 
-    def history_list(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+    def history_list(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        account_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         if self._history is None:
             return []
-        return self._history.list(limit=limit, offset=offset)
+        return self._history.list(limit=limit, offset=offset, account_id=account_id)
 
-    def history_get(self, entry_id: str) -> dict[str, Any] | None:
+    def history_get(self, entry_id: str, account_id: str | None = None) -> dict[str, Any] | None:
         if self._history is None:
             return None
-        return self._history.get(entry_id)
+        return self._history.get(entry_id, account_id=account_id)
 
-    async def history_delete(self, entry_id: str) -> bool:
+    async def history_delete(self, entry_id: str, account_id: str | None = None) -> bool:
         if self._history is None:
             return False
-        deleted = self._history.delete(entry_id)
+        deleted = self._history.delete(entry_id, account_id=account_id)
         if deleted:
             await self._broadcast({"type": "history_deleted", "id": entry_id})
         return deleted
 
-    async def history_clear(self) -> int:
+    async def history_clear(self, account_id: str | None = None) -> int:
         if self._history is None:
             return 0
-        removed = self._history.clear()
+        removed = self._history.clear(account_id=account_id)
         await self._broadcast({"type": "history_cleared"})
         return removed
 
@@ -245,6 +262,8 @@ class TaskManager:
         tasks = [
             {
                 "task_id": task.task_id,
+                "account_name": task.account_name,
+                "account_id": task.account_id,
                 "model": task.model,
                 "messages": task.messages,
                 "created": task.created,

@@ -2,6 +2,27 @@
 from dataclasses import dataclass
 
 
+def load_dotenv() -> None:
+    env_path = os.getenv(
+        "RELAY_ENV_FILE",
+        os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"),
+    )
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+
+
 def _csv(value: str) -> set[str]:
     return {item.strip() for item in value.split(",") if item.strip()}
 
@@ -28,9 +49,13 @@ class Settings:
     model_id: str = "answerly"
     history_db_path: str = "data/history.db"
     history_limit: int = 500
+    admin_username: str = "admin"
+    admin_password: str = "dev-admin-password"
+    admin_session_seconds: int = 86400
 
     @classmethod
     def from_env(cls) -> "Settings":
+        load_dotenv()
         api_keys = _csv(os.getenv("RELAY_API_KEYS", ""))
         device_keys = _device_keys(os.getenv("RELAY_DEVICE_KEYS", ""))
         device_ids = _csv(os.getenv("RELAY_DEVICE_IDS", ",".join(device_keys)))
@@ -47,5 +72,7 @@ class Settings:
             task_timeout_seconds=float(os.getenv("RELAY_TASK_TIMEOUT_SECONDS", "120")),
             history_db_path=os.getenv("RELAY_HISTORY_DB", "data/history.db"),
             history_limit=int(os.getenv("RELAY_HISTORY_LIMIT", "500")),
+            admin_username=os.getenv("RELAY_ADMIN_USERNAME", "admin"),
+            admin_password=os.getenv("RELAY_ADMIN_PASSWORD", "dev-admin-password"),
+            admin_session_seconds=int(os.getenv("RELAY_ADMIN_SESSION_SECONDS", "86400")),
         )
-

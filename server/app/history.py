@@ -63,7 +63,9 @@ class HistoryStore:
                     response_content TEXT NOT NULL,
                     finish_reason TEXT NOT NULL,
                     source TEXT NOT NULL,
-                    device_id TEXT
+                    device_id TEXT,
+                    account_id TEXT,
+                    account_name TEXT
                 )
                 """
             )
@@ -82,6 +84,10 @@ class HistoryStore:
             self._conn.execute("UPDATE chat_history SET updated_at = created_at")
         if "conversation_key" not in columns:
             self._conn.execute("ALTER TABLE chat_history ADD COLUMN conversation_key TEXT")
+        if "account_id" not in columns:
+            self._conn.execute("ALTER TABLE chat_history ADD COLUMN account_id TEXT")
+        if "account_name" not in columns:
+            self._conn.execute("ALTER TABLE chat_history ADD COLUMN account_name TEXT")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_history_key ON chat_history(conversation_key)"
         )
@@ -96,8 +102,11 @@ class HistoryStore:
         source: str = "manual",
         device_id: str | None = None,
         entry_id: str | None = None,
+        account_id: str | None = None,
+        account_name: str | None = None,
     ) -> dict[str, Any]:
-        key = conversation_key(request_messages)
+        base_key = conversation_key(request_messages)
+        key = f"{account_id or 'legacy'}:{base_key}"
         now = int(time.time())
         messages_json = json.dumps(request_messages, ensure_ascii=False)
         response_json = json.dumps(response_content, ensure_ascii=False)
@@ -106,23 +115,36 @@ class HistoryStore:
                 "SELECT id FROM chat_history WHERE conversation_key = ? ORDER BY updated_at DESC LIMIT 1",
                 (key,),
             ).fetchone()
+            if existing is None and account_id is not None:
+                existing = self._conn.execute(
+                    """
+                    SELECT id FROM chat_history
+                    WHERE conversation_key = ? AND account_id IS NULL
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (base_key,),
+                ).fetchone()
             if existing is not None:
                 entry_id = existing["id"]
                 self._conn.execute(
                     """
                     UPDATE chat_history
-                    SET updated_at = ?, model = ?, request_messages = ?,
+                    SET updated_at = ?, conversation_key = ?, model = ?, request_messages = ?,
                         response_content = ?, finish_reason = ?, source = ?, device_id = ?
+                    , account_id = ?, account_name = ?
                     WHERE id = ?
                     """,
                     (
                         now,
+                        key,
                         model,
                         messages_json,
                         response_json,
                         finish_reason,
                         source,
                         device_id,
+                        account_id,
+                        account_name,
                         entry_id,
                     ),
                 )
@@ -132,8 +154,9 @@ class HistoryStore:
                     """
                     INSERT INTO chat_history
                         (id, created_at, updated_at, conversation_key, model,
-                         request_messages, response_content, finish_reason, source, device_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         request_messages, response_content, finish_reason, source, device_id,
+                         account_id, account_name)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry_id,
@@ -146,6 +169,8 @@ class HistoryStore:
                         finish_reason,
                         source,
                         device_id,
+                        account_id,
+                        account_name,
                     ),
                 )
             self._conn.execute(
@@ -161,36 +186,70 @@ class HistoryStore:
         assert entry is not None
         return entry
 
-    def list(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+    def list(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        account_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM chat_history
-                ORDER BY updated_at DESC, rowid DESC
-                LIMIT ? OFFSET ?
-                """,
-                (limit, offset),
-            ).fetchall()
+            if account_id is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM chat_history
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM chat_history
+                    WHERE account_id = ? OR account_id IS NULL
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (account_id, limit, offset),
+                ).fetchall()
         return [self._row(row) for row in rows]
 
-    def get(self, entry_id: str) -> dict[str, Any] | None:
+    def get(self, entry_id: str, account_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM chat_history WHERE id = ?", (entry_id,)
-            ).fetchone()
+            if account_id is None:
+                row = self._conn.execute(
+                    "SELECT * FROM chat_history WHERE id = ?", (entry_id,)
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM chat_history WHERE id = ? AND (account_id = ? OR account_id IS NULL)",
+                    (entry_id, account_id),
+                ).fetchone()
         return self._row(row) if row is not None else None
 
-    def delete(self, entry_id: str) -> bool:
+    def delete(self, entry_id: str, account_id: str | None = None) -> bool:
         with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM chat_history WHERE id = ?", (entry_id,)
-            )
+            if account_id is None:
+                cursor = self._conn.execute(
+                    "DELETE FROM chat_history WHERE id = ?", (entry_id,)
+                )
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM chat_history WHERE id = ? AND (account_id = ? OR account_id IS NULL)",
+                    (entry_id, account_id),
+                )
             self._conn.commit()
         return cursor.rowcount > 0
 
-    def clear(self) -> int:
+    def clear(self, account_id: str | None = None) -> int:
         with self._lock:
-            cursor = self._conn.execute("DELETE FROM chat_history")
+            if account_id is None:
+                cursor = self._conn.execute("DELETE FROM chat_history")
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM chat_history WHERE account_id = ? OR account_id IS NULL",
+                    (account_id,),
+                )
             self._conn.commit()
         return cursor.rowcount
 
@@ -206,4 +265,6 @@ class HistoryStore:
             "finish_reason": row["finish_reason"],
             "source": row["source"],
             "device_id": row["device_id"],
+            "account_id": row["account_id"] if "account_id" in row.keys() else None,
+            "account_name": row["account_name"] if "account_name" in row.keys() else None,
         }

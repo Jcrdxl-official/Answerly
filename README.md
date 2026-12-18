@@ -1,6 +1,6 @@
 # Answerly
 
-Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求，服务端通过 WebSocket 把请求转给已认证的 Android 客户端，用户手动输入回答后再返回兼容 OpenAI 的响应。
+Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求，服务端通过 WebSocket 把请求转给已认证的 Android 客户端，用户手动输入回答后再返回兼容 OpenAI 的响应。服务端支持多个 API 账号，每个账号可使用独立的模型名和聊天记录。
 
 > 本项目通过 **GitHub Copilot** 构建（服务端、Android 客户端、协议文档与测试均由 Copilot 生成并迭代）。
 
@@ -15,7 +15,7 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 
 服务端会把每次完成的请求（人工回答或离线自动回复）写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改，最多保留 `RELAY_HISTORY_LIMIT` 条，默认 500）。
 
-同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。因此历史列表里一个对话只出现一次。
+同一个账号下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。因此历史列表里一个对话只出现一次。用 API Key 访问时，记录按账号隔离；设备密钥访问历史接口时可查看所有账号的记录。
 
 - `GET /v1/history?limit=100&offset=0`：列出记录（API Key 或设备密钥均可）
 - `GET /v1/history/{id}`：查看单条
@@ -23,6 +23,12 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 - `DELETE /v1/history`：清空全部，并广播 `history_cleared`
 
 Android 客户端首页的“聊天”页会平铺展示全部历史记录，点击卡片进入只读聊天页；卡片上的删除按钮会同步删除服务端记录，顶部“清空”按钮会清空全部。
+
+## API 账号管理
+
+服务端的 `/admin` 页面可管理 API 账号：创建、编辑、启用/停用、删除账号，以及轮换 API Key。每个账号有自己的模型名；调用 `/v1/models` 会返回该 API Key 对应的模型，聊天请求中的 `model` 必须与之匹配。管理员登录配置为 `RELAY_ADMIN_USERNAME` 和 `RELAY_ADMIN_PASSWORD`。
+
+生产环境请设置强管理员密码、API Key 和设备密钥，不要将任何真实凭据提交到 Git。启动脚本可从 `server/.answerly-runtime.env` 加载本地运行配置；该文件应仅允许服务账号读取，且不应上传。
 
 ## 快速启动服务端
 
@@ -41,7 +47,20 @@ chmod +x start.sh
 ./start.sh --stop       # 停止后台进程
 ```
 
-脚本会自动创建 `.venv`、安装依赖、创建 `data/` 目录，并在未设置环境变量时使用默认凭据。
+Linux/macOS 启动脚本会自动创建 `.venv`、安装依赖并创建 `data/` 目录。Linux/macOS 下必须通过环境变量或 `server/.answerly-runtime.env` 提供 `RELAY_API_KEYS` 和 `RELAY_DEVICE_KEYS`；启动脚本不会回退到开发默认密钥。
+
+例如，复制并编辑本地配置文件（不要提交真实密钥）：
+
+```bash
+cat > .answerly-runtime.env <<'EOF'
+RELAY_API_KEYS=replace-with-a-long-random-api-key
+RELAY_DEVICE_KEYS=android-1:replace-with-a-long-random-device-key
+RELAY_DEVICE_IDS=android-1
+RELAY_ADMIN_USERNAME=admin
+RELAY_ADMIN_PASSWORD=replace-with-a-strong-password
+EOF
+chmod 600 .answerly-runtime.env
+```
 
 Windows（PowerShell）：
 
@@ -80,11 +99,10 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/root/Answerly/server
-Environment=RELAY_API_KEYS=dev-api-key
-Environment=RELAY_DEVICE_KEYS=android-1:dev-device-key
-Environment=RELAY_DEVICE_IDS=android-1
-ExecStart=/root/Answerly/server/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
-Restart=always
+EnvironmentFile=/root/Answerly/server/.answerly-runtime.env
+ExecStart=/root/Answerly/server/start.sh
+Restart=on-failure
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -113,12 +131,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `RELAY_API_KEYS` | `dev-api-key` | 允许调用 `/v1/*` 的 API Key，逗号分隔 |
-| `RELAY_DEVICE_KEYS` | `android-1:dev-device-key` | 设备 ID 与设备密钥，格式 `id:key`，逗号分隔 |
+| `RELAY_API_KEYS` | 必填 | 允许调用 `/v1/*` 的 API Key，逗号分隔 |
+| `RELAY_DEVICE_KEYS` | 必填 | 设备 ID 与设备密钥，格式 `id:key`，逗号分隔 |
 | `RELAY_DEVICE_IDS` | 由 `RELAY_DEVICE_KEYS` 推导 | 允许连接的设备 ID |
 | `RELAY_TASK_TIMEOUT_SECONDS` | `120` | 单个任务等待人工回答的超时秒数 |
 | `RELAY_HISTORY_DB` | `data/history.db` | SQLite 历史库路径 |
 | `RELAY_HISTORY_LIMIT` | `500` | 历史记录最大保留条数 |
+| `RELAY_ADMIN_USERNAME` | `admin` | 管理页面登录用户名 |
+| `RELAY_ADMIN_PASSWORD` | `dev-admin-password` | 管理页面登录密码；生产环境必须设置强密码 |
+| `RELAY_ADMIN_SESSION_SECONDS` | `86400` | 管理员登录会话有效秒数 |
 | `RELAY_HOST` / `RELAY_PORT` | `0.0.0.0` / `8000` | 仅启动脚本使用 |
 | `RELAY_PIP_INDEX` | 空 | 仅启动脚本使用，指定 pip 镜像源，例如 `https://pypi.tuna.tsinghua.edu.cn/simple` |
 
@@ -134,9 +155,9 @@ docker compose up --build
 
 - 服务端 WebSocket 地址，例如 `ws://10.0.2.2:8000/ws/device`
 - 设备 ID：`android-1`
-- 设备密钥：`dev-device-key`
+- 设备密钥：部署时配置的设备密钥
 
-服务端 API Key 通过 `Authorization: Bearer dev-api-key` 或 `X-API-Key: dev-api-key` 发送。
+服务端 API Key 通过 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>` 发送。请使用管理员创建或轮换后取得的 API Key。
 
 ## 最小验证
 
