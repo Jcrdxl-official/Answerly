@@ -247,34 +247,39 @@ class TaskManager:
         self,
         limit: int = 100,
         offset: int = 0,
-        account_id: str | None = None,
+        *,
+        device_id: str,
     ) -> list[dict[str, Any]]:
         if self._history is None:
             return []
-        return self._history.list(limit=limit, offset=offset, account_id=account_id)
+        return self._history.list(limit=limit, offset=offset, device_id=device_id)
 
-    def history_get(self, entry_id: str, account_id: str | None = None) -> dict[str, Any] | None:
+    def history_get(self, entry_id: str, *, device_id: str) -> dict[str, Any] | None:
         if self._history is None:
             return None
-        return self._history.get(entry_id, account_id=account_id)
+        return self._history.get(entry_id, device_id=device_id)
 
-    async def history_delete(self, entry_id: str, account_id: str | None = None) -> bool:
+    async def history_delete(self, entry_id: str, *, device_id: str) -> bool:
         if self._history is None:
             return False
-        deleted = self._history.delete(entry_id, account_id=account_id)
+        deleted = self._history.delete(entry_id, device_id=device_id)
         if deleted:
-            await self._broadcast({"type": "history_deleted", "id": entry_id})
+            await self._broadcast(
+                device_id, {"type": "history_deleted", "id": entry_id}
+            )
         return deleted
 
-    async def history_clear(self, account_id: str | None = None) -> int:
+    async def history_clear(self, *, device_id: str) -> int:
         if self._history is None:
             return 0
-        removed = self._history.clear(account_id=account_id)
-        await self._broadcast({"type": "history_cleared"})
+        removed = self._history.clear(device_id=device_id)
+        if removed:
+            await self._broadcast(device_id, {"type": "history_cleared"})
         return removed
 
-    async def _broadcast(self, message: dict[str, Any]) -> None:
-        for websocket in list(self._devices.values()):
+    async def _broadcast(self, device_id: str, message: dict[str, Any]) -> None:
+        websocket = self._devices.get(device_id)
+        if websocket is not None:
             try:
                 await websocket.send_json(message)
             except Exception:

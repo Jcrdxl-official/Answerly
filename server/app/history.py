@@ -89,7 +89,8 @@ class HistoryStore:
         if "account_name" not in columns:
             self._conn.execute("ALTER TABLE chat_history ADD COLUMN account_name TEXT")
         self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_chat_history_key ON chat_history(conversation_key)"
+            "CREATE INDEX IF NOT EXISTS idx_chat_history_device_updated "
+            "ON chat_history(device_id, updated_at)"
         )
 
     def add(
@@ -106,19 +107,28 @@ class HistoryStore:
         account_name: str | None = None,
     ) -> dict[str, Any]:
         base_key = conversation_key(request_messages)
-        key = f"{account_id or 'legacy'}:{base_key}"
+        key = f"{device_id or 'unassigned'}:{base_key}"
         now = int(time.time())
         messages_json = json.dumps(request_messages, ensure_ascii=False)
         response_json = json.dumps(response_content, ensure_ascii=False)
         with self._lock:
-            existing = self._conn.execute(
+            candidates = self._conn.execute(
                 """
-                SELECT id FROM chat_history
-                WHERE conversation_key = ? AND account_id IS ?
-                ORDER BY updated_at DESC LIMIT 1
+                SELECT id, request_messages FROM chat_history
+                WHERE device_id IS ?
+                ORDER BY updated_at DESC, rowid DESC
                 """,
-                (key, account_id),
-            ).fetchone()
+                (device_id,),
+            ).fetchall()
+            existing = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if conversation_key(json.loads(candidate["request_messages"]))
+                    == base_key
+                ),
+                None,
+            )
             if existing is not None:
                 entry_id = existing["id"]
                 self._conn.execute(
@@ -168,97 +178,65 @@ class HistoryStore:
                         account_name,
                     ),
                 )
-            if account_id is None:
-                self._conn.execute(
-                    """
-                    DELETE FROM chat_history WHERE id NOT IN (
-                        SELECT id FROM chat_history
-                        ORDER BY updated_at DESC, rowid DESC LIMIT ?
-                    )
-                    """,
-                    (self._limit,),
+            self._conn.execute(
+                """
+                DELETE FROM chat_history
+                WHERE device_id IS ? AND id NOT IN (
+                    SELECT id FROM chat_history
+                    WHERE device_id IS ?
+                    ORDER BY updated_at DESC, rowid DESC LIMIT ?
                 )
-            else:
-                self._conn.execute(
-                    """
-                    DELETE FROM chat_history
-                    WHERE account_id = ? AND id NOT IN (
-                        SELECT id FROM chat_history
-                        WHERE account_id = ?
-                        ORDER BY updated_at DESC, rowid DESC LIMIT ?
-                    )
-                    """,
-                    (account_id, account_id, self._limit),
-                )
+                """,
+                (device_id, device_id, self._limit),
+            )
             self._conn.commit()
-        entry = self.get(entry_id, account_id=account_id)
-        assert entry is not None
-        return entry
+            row = self._conn.execute(
+                "SELECT * FROM chat_history WHERE id = ?", (entry_id,)
+            ).fetchone()
+        assert row is not None
+        return self._row(row)
 
     def list(
         self,
         limit: int = 100,
         offset: int = 0,
-        account_id: str | None = None,
+        *,
+        device_id: str,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            if account_id is None:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM chat_history
-                    ORDER BY updated_at DESC, rowid DESC
-                    LIMIT ? OFFSET ?
-                    """,
-                    (limit, offset),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM chat_history
-                    WHERE account_id = ?
-                    ORDER BY updated_at DESC, rowid DESC
-                    LIMIT ? OFFSET ?
-                    """,
-                    (account_id, limit, offset),
-                ).fetchall()
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chat_history
+                WHERE device_id = ?
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                (device_id, limit, offset),
+            ).fetchall()
         return [self._row(row) for row in rows]
 
-    def get(self, entry_id: str, account_id: str | None = None) -> dict[str, Any] | None:
+    def get(self, entry_id: str, *, device_id: str) -> dict[str, Any] | None:
         with self._lock:
-            if account_id is None:
-                row = self._conn.execute(
-                    "SELECT * FROM chat_history WHERE id = ?", (entry_id,)
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    "SELECT * FROM chat_history WHERE id = ? AND account_id = ?",
-                    (entry_id, account_id),
-                ).fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM chat_history WHERE id = ? AND device_id = ?",
+                (entry_id, device_id),
+            ).fetchone()
         return self._row(row) if row is not None else None
 
-    def delete(self, entry_id: str, account_id: str | None = None) -> bool:
+    def delete(self, entry_id: str, *, device_id: str) -> bool:
         with self._lock:
-            if account_id is None:
-                cursor = self._conn.execute(
-                    "DELETE FROM chat_history WHERE id = ?", (entry_id,)
-                )
-            else:
-                cursor = self._conn.execute(
-                    "DELETE FROM chat_history WHERE id = ? AND account_id = ?",
-                    (entry_id, account_id),
-                )
+            cursor = self._conn.execute(
+                "DELETE FROM chat_history WHERE id = ? AND device_id = ?",
+                (entry_id, device_id),
+            )
             self._conn.commit()
         return cursor.rowcount > 0
 
-    def clear(self, account_id: str | None = None) -> int:
+    def clear(self, *, device_id: str) -> int:
         with self._lock:
-            if account_id is None:
-                cursor = self._conn.execute("DELETE FROM chat_history")
-            else:
-                cursor = self._conn.execute(
-                    "DELETE FROM chat_history WHERE account_id = ?",
-                    (account_id,),
-                )
+            cursor = self._conn.execute(
+                "DELETE FROM chat_history WHERE device_id = ?", (device_id,)
+            )
             self._conn.commit()
         return cursor.rowcount
 

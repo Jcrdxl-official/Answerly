@@ -113,17 +113,15 @@ The server accepts JPEG, PNG, and WebP images, up to 5 images per reply, 10 MB p
 
 ## Chat history
 
-Every completed model-targeted request is persisted in SQLite.
+Every completed model-targeted request is persisted in SQLite. History is partitioned by `device_id`, not API account: the conversation key is based on the SHA-256 of the first `user` message text, and a follow-up on the same device updates the matching row even when a different API account made the request. The list is ordered by `updated_at` descending, and `RELAY_HISTORY_LIMIT` is applied per device.
 
-Entries are grouped by account and conversation: the conversation key is based on the SHA-256 of the first `user` message text, and each API account has its own conversation namespace. Follow-up requests in the same account and conversation update the existing row (its `messages` and `response` are replaced with the newest values) instead of creating a new one. The list is ordered by `updated_at` descending.
+An API key must specify `device_id` and may only access a device assigned to that account. A device key is scoped to the device authenticated by that key; the client may omit `device_id`, and a supplied ID must match the authenticated device. The Android history UI uses the device key, so the server derives its scope without an extra client parameter. WebSocket history operations are scoped to the device authenticated for that connection. Delete/clear change notifications are sent only to that device.
 
-An API key can view and manage its account's history. A valid device key can access history across accounts so the Android client can show the complete device history.
+Existing rows with a non-null `device_id` are immediately visible only within that device partition, including rows whose `account_id` is null; no data copy or rewrite is needed. Rows whose `device_id` is null remain unassigned and are not exposed to any device. Do not infer their device from an account or message content. If later migration is needed, back up the database, verify each candidate row's routing provenance from trusted metadata, and assign only confirmed rows in an explicit transaction; leave ambiguous rows unassigned.
 
-API-key history is restricted to rows with that exact account ID. Older unowned history rows are not exposed to or claimed by API accounts; they remain available through device-key history access.
+### `GET /v1/history?device_id=android-1&limit=100&offset=0`
 
-### `GET /v1/history?limit=100&offset=0`
-
-Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a device key (`X-Device-Key`).
+Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a device key (`X-Device-Key`). API-key requests must include an assigned `device_id`; device-key requests may omit it.
 
 ```json
 {
@@ -147,19 +145,19 @@ Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a devi
 
 ### `GET /v1/history/{id}`
 
-Returns a single entry, or HTTP 404 when it does not exist.
+API-key requests must also include `?device_id=<assigned-device-id>`. A device-key request may omit it. Returns a single entry in that device's partition, or HTTP 404 when it does not exist in that partition.
 
 ### `DELETE /v1/history/{id}`
 
-Deletes one entry on the server and broadcasts `{"type": "history_deleted", "id": "<id>"}` to all connected devices.
+API-key requests must also include `?device_id=<assigned-device-id>`. A device-key request may omit it. Deletes one entry in that device's partition and sends `{"type": "history_deleted", "id": "<id>"}` only to that device's connected WebSocket.
 
 ### `DELETE /v1/history`
 
-Deletes all entries and broadcasts `{"type": "history_cleared"}`.
+API-key requests must include `?device_id=<assigned-device-id>`. A device-key request may omit it. Deletes all entries in that device's partition and sends `{"type": "history_cleared"}` only to that device's connected WebSocket.
 
 ### WebSocket history messages
 
-Devices may also manage history over the WebSocket:
+Devices may also manage their own history over the authenticated WebSocket:
 
 ```json
 {"type": "history_list", "limit": 100, "offset": 0}
@@ -172,7 +170,7 @@ The server replies with `{"type": "history_list", "data": [...]}`.
 {"type": "history_clear"}
 ```
 
-Both trigger the same broadcasts as the HTTP endpoints, so every connected client stays in sync.
+Both trigger the same device-scoped notifications as the HTTP endpoints.
 
 ### Offline auto-reply configuration
 
