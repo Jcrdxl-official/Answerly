@@ -175,7 +175,7 @@ python -m pytest
 
 - `Answerly-debug.apk`：debug 签名，可直接侧载安装（需允许「未知来源」）。
 
-GitHub Actions 的 `Android APK` workflow 会在推送或向 `master` 提交 PR 时构建 debug APK；也可手动运行。构建产物以 `answerly-debug-apk` artifact 提供下载。
+GitHub Actions 的 `Android APK` workflow 会在推送或向 `master` 提交 PR 时构建 debug APK；也可手动运行。构建产物以 `answerly-debug-apk` artifact 提供下载。推送 `v*` 格式的 tag 会自动创建 GitHub Release 并附上 `Answerly-debug.apk`。
 
 ## License
 
