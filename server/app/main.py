@@ -11,20 +11,24 @@ from pydantic import BaseModel, Field
 
 from .accounts import Account, AccountStore
 from .config import Settings
+from .devices import Device, DeviceStore
 from .history import HistoryStore
 from .tasks import AllDevicesDisconnected, NoDeviceConnected, TaskError, TaskManager, TaskTimedOut
 
 settings = Settings.from_env()
 history = HistoryStore(settings.history_db_path, settings.history_limit)
+devices = DeviceStore(settings.history_db_path)
+devices.import_legacy(settings.device_keys)
 accounts = AccountStore(settings.history_db_path)
-accounts.ensure_legacy_accounts(settings.api_keys, settings.model_id)
+accounts.migrate_legacy_device_assignments()
+accounts.ensure_legacy_accounts(settings.api_keys)
 manager = TaskManager(history)
 app = FastAPI(title="Answerly API", version="0.1.0")
 _admin_sessions: dict[str, float] = {}
 
 
 class ChatRequest(BaseModel):
-    model: str = "answerly"
+    model: str
     messages: list[dict[str, Any]] = Field(min_length=1)
     stream: bool = False
     temperature: float | None = None
@@ -39,9 +43,16 @@ class AdminLoginRequest(BaseModel):
 
 class AccountRequest(BaseModel):
     name: str
-    model_name: str
+    device_ids: list[str] = Field(default_factory=list)
     enabled: bool = True
-    device_id: str | None = None
+
+
+class DeviceCreateRequest(BaseModel):
+    device_id: str
+
+
+class DeviceUpdateRequest(BaseModel):
+    enabled: bool
 
 
 def _token(authorization: str | None, x_api_key: str | None) -> str | None:
@@ -67,7 +78,7 @@ def _require_history_access(
     account = accounts.find_by_key(_token(authorization, x_api_key) or "")
     if account is not None and account.enabled:
         return account
-    if x_device_key and x_device_key in settings.device_keys.values():
+    if x_device_key and devices.find_by_key(x_device_key) is not None:
         return None
     raise HTTPException(status_code=401, detail={"error": {"message": "invalid API key", "type": "authentication_error"}})
 
@@ -93,9 +104,8 @@ def _account_json(account: Account, api_key: str | None = None) -> dict[str, Any
     result = {
         "id": account.id,
         "name": account.name,
-        "model_name": account.model_name,
         "enabled": account.enabled,
-        "device_id": account.device_id,
+        "device_ids": list(account.device_ids),
         "key_prefix": account.key_prefix,
         "created_at": account.created_at,
         "updated_at": account.updated_at,
@@ -105,9 +115,36 @@ def _account_json(account: Account, api_key: str | None = None) -> dict[str, Any
     return result
 
 
+def _device_json(device: Device, device_key: str | None = None) -> dict[str, Any]:
+    result = {
+        "device_id": device.device_id,
+        "enabled": device.enabled,
+        "key_prefix": device.key_prefix,
+        "created_at": device.created_at,
+        "updated_at": device.updated_at,
+    }
+    if device_key is not None:
+        result["device_key"] = device_key
+    return result
+
+
+def _validate_device_ids(device_ids: list[str]) -> list[str]:
+    normalized = []
+    for raw_id in device_ids:
+        try:
+            device_id = DeviceStore.validate_id(raw_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if devices.get(device_id) is None:
+            raise HTTPException(status_code=400, detail=f"device not found: {device_id}")
+        if device_id not in normalized:
+            normalized.append(device_id)
+    return normalized
+
+
 def _require_device_key(websocket: WebSocket, device_id: str) -> bool:
     provided = websocket.headers.get("x-device-key") or _token(websocket.headers.get("authorization"), None)
-    return device_id in settings.device_ids and provided == settings.device_keys.get(device_id)
+    return bool(provided) and devices.authenticate(device_id, provided)
 
 
 def _openai_content(content: Any) -> Any:
@@ -136,16 +173,20 @@ async def models(authorization: str | None = Header(default=None), x_api_key: st
     account = _account_for_request(authorization, x_api_key)
     return {
         "object": "list",
-        "data": [{
-            "id": account.model_name,
-            "object": "model",
-            "created": 0,
-            "owned_by": "answerly",
-            "capabilities": {
-                "input_modalities": ["text", "image"],
-                "output_modalities": ["text", "image"],
-            },
-        }],
+        "data": [
+            {
+                "id": device_id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "answerly",
+                "capabilities": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text", "image"],
+                },
+            }
+            for device_id in account.device_ids
+            if devices.get(device_id, enabled_only=True) is not None
+        ],
     }
 
 
@@ -156,11 +197,33 @@ async def chat_completions(
     x_api_key: str | None = Header(default=None),
 ) -> dict[str, Any] | StreamingResponse:
     account = _account_for_request(authorization, x_api_key)
-    if request.model != account.model_name:
-        raise HTTPException(status_code=400, detail={"error": {"message": f"model must be {account.model_name}", "type": "invalid_request_error"}})
+    if request.model not in account.device_ids:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "model is not available to this API key",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+    if devices.get(request.model, enabled_only=True) is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "model device is disabled or not registered",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
     try:
         payload = request.model_dump()
-        payload.update({"account_id": account.id, "account_name": account.name})
+        payload.update({
+            "target_device_id": request.model,
+            "account_id": account.id,
+            "account_name": account.name,
+        })
         result = await manager.dispatch(payload, settings.task_timeout_seconds)
     except NoDeviceConnected as exc:
         raise HTTPException(status_code=503, detail={"error": {"message": str(exc), "type": "device_unavailable"}}) from exc
@@ -283,56 +346,85 @@ async def history_clear(
 
 
 ADMIN_HTML = """<!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Answerly accounts</title>
+<title>Answerly 管理</title>
 <style>
 body{font-family:system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#f6f7f9;color:#202124}
 main{background:white;border-radius:12px;padding:1.5rem;box-shadow:0 2px 12px #0001}
-input,button{font:inherit;padding:.55rem .7rem;margin:.25rem 0} input{width:100%;box-sizing:border-box}
+input,button,select{font:inherit;padding:.55rem .7rem;margin:.25rem 0} input{width:100%;box-sizing:border-box}
 button{cursor:pointer;border:1px solid #bbb;border-radius:6px;background:#fff} button.primary{background:#1769e0;color:#fff;border-color:#1769e0}
 table{width:100%;border-collapse:collapse;margin-top:1rem} th,td{text-align:left;padding:.65rem;border-bottom:1px solid #eee;vertical-align:top}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.6rem}.error{color:#b00020}.key{background:#fff7d6;padding:.7rem;word-break:break-all}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:.6rem}.error{color:#b00020}.key{background:#fff7d6;padding:.7rem;word-break:break-all}
 .muted{color:#666;font-size:.9rem}.hidden{display:none}
+select[multiple]{min-height:8rem}dialog{border:0;border-radius:12px;max-width:32rem;width:calc(100% - 2rem);box-shadow:0 2px 24px #0004}dialog::backdrop{background:#0006}
 </style>
 </head>
 <body><main>
-<h1>Answerly accounts</h1>
+<h1>Answerly 服务端管理</h1>
 <section id="login">
-<p class="muted">Administrator login</p>
-<input id="username" placeholder="Username" autocomplete="username">
-<input id="password" type="password" placeholder="Password" autocomplete="current-password">
-<button class="primary" onclick="login()">Sign in</button><p id="loginError" class="error"></p>
+<p class="muted">管理员登录</p>
+<input id="username" placeholder="用户名" autocomplete="username">
+<input id="password" type="password" placeholder="密码" autocomplete="current-password">
+<button class="primary" onclick="login()">登录</button><p id="loginError" class="error"></p>
 </section>
 <section id="app" class="hidden">
-<button onclick="logout()">Sign out</button>
-<h2>Create account</h2>
+<button onclick="logout()">退出</button>
+<p id="loadError" class="error"></p>
+<h2>设备</h2>
+<p class="muted">设备 ID 同时作为 API 模型名。设备密钥只在登记或轮换时显示，请立即复制到对应 APK。</p>
 <div class="grid">
-<input id="name" placeholder="Account name">
-<input id="model" placeholder="Model name">
-<input id="device" placeholder="Device ID (optional)">
+<input id="newDeviceId" placeholder="设备 ID">
+<button class="primary" onclick="createDevice()">登记设备并生成密钥</button>
 </div>
-<button class="primary" onclick="createAccount()">Create account</button>
-<p id="message" class="key hidden"></p>
-<h2>Accounts</h2><table><thead><tr><th>Name</th><th>Model</th><th>Key</th><th>Status</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>设备 ID / 模型</th><th>密钥前缀</th><th>状态</th><th>操作</th></tr></thead><tbody id="deviceRows"></tbody></table>
+<h2>API 账号</h2>
+<div class="grid">
+<input id="name" placeholder="API 账号名称">
+<label>允许使用的设备模型（可多选）
+<select id="accountDevices" multiple size="5"></select></label>
+</div>
+<button class="primary" onclick="createAccount()">创建 API Key</button>
+<p id="secretMessage" class="key hidden" aria-live="polite"></p>
+<table><thead><tr><th>名称</th><th>可用模型</th><th>API Key 前缀</th><th>状态</th><th>操作</th></tr></thead><tbody id="accountRows"></tbody></table>
 </section>
+<dialog id="editDialog">
+<form method="dialog">
+<h2>编辑 API 账号</h2>
+<label>账号名称<input id="editName"></label>
+<label>可用设备模型（可多选）<select id="editDevices" multiple size="6"></select></label>
+<label><input id="editEnabled" type="checkbox" style="width:auto">启用 API Key</label>
+<div><button type="button" onclick="saveAccountEdit()">保存</button><button>取消</button></div>
+</form>
+</dialog>
 <script>
 const $=id=>document.getElementById(id);
-async function api(url, options={}){const r=await fetch(url,{credentials:'same-origin',headers:{'Content-Type':'application/json',...(options.headers||{})},...options});if(r.status===401)showLogin();const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||data.error||'Request failed');return data}
+let registeredDevices=[];
+let editingAccountId=null;
+async function api(url, options={}){const r=await fetch(url,{credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});if(r.status===401)showLogin();const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:(data.error?.message||'Request failed'));return data}
 function showLogin(){$('login').classList.remove('hidden');$('app').classList.add('hidden')}
 function showApp(){$('login').classList.add('hidden');$('app').classList.remove('hidden');load()}
 async function login(){try{await api('/admin/api/login',{method:'POST',body:JSON.stringify({username:$('username').value,password:$('password').value})});showApp()}catch(e){$('loginError').textContent=e.message}}
 async function logout(){await api('/admin/api/logout',{method:'POST'});showLogin()}
-function row(a){return `<tr><td>${esc(a.name)}</td><td>${esc(a.model_name)}</td><td>${esc(a.key_prefix)}…</td><td>${a.enabled?'Enabled':'Disabled'}</td><td><button onclick="toggle('${a.id}',${!a.enabled})">${a.enabled?'Disable':'Enable'}</button> <button onclick="editAccount('${a.id}','${esc(a.name)}','${esc(a.model_name)}','${esc(a.device_id||'')}')">Edit</button> <button onclick="regen('${a.id}')">New key</button> <button onclick="removeAccount('${a.id}')">Delete</button></td></tr>`}
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function load(){try{const d=await api('/admin/api/accounts');$('rows').innerHTML=d.data.map(row).join('')}catch(e){}}
-async function createAccount(){try{const d=await api('/admin/api/accounts',{method:'POST',body:JSON.stringify({name:$('name').value,model_name:$('model').value,device_id:$('device').value||null})});$('message').textContent='New API key (shown once): '+d.api_key;$('message').classList.remove('hidden');$('name').value='';$('model').value='';$('device').value='';load()}catch(e){$('message').textContent=e.message;$('message').classList.remove('hidden')}}
-async function toggle(id,enabled){try{const d=await api('/admin/api/accounts/'+id);await api('/admin/api/accounts/'+id,{method:'PUT',body:JSON.stringify({...d,enabled})});load()}catch(e){alert(e.message)}}
-async function editAccount(id,name,model,device){const n=prompt('Account name',name);if(n===null)return;const m=prompt('Model name',model);if(m===null)return;const d=prompt('Device ID (optional)',device);if(d===null)return;try{const old=await api('/admin/api/accounts/'+id);await api('/admin/api/accounts/'+id,{method:'PUT',body:JSON.stringify({name:n,model_name:m,device_id:d||null,enabled:old.enabled})});load()}catch(e){alert(e.message)}}
-async function regen(id){if(!confirm('Replace this API key? The old key will stop working.'))return;try{const d=await api('/admin/api/accounts/'+id+'/regenerate-key',{method:'POST'});$('message').textContent='New API key (shown once): '+d.api_key;$('message').classList.remove('hidden')}catch(e){alert(e.message)}}
-async function removeAccount(id){if(!confirm('Delete this account?'))return;try{await api('/admin/api/accounts/'+id,{method:'DELETE'});load()}catch(e){alert(e.message)}}
+function accountRow(a){const models=a.device_ids.length?a.device_ids.map(esc).join(', '):'（未分配模型）';return `<tr><td>${esc(a.name)}</td><td>${models}</td><td>${esc(a.key_prefix)}…</td><td>${a.enabled?'启用':'停用'}</td><td><button onclick="toggleAccount('${a.id}',${!a.enabled})">${a.enabled?'停用':'启用'}</button> <button onclick="editAccount('${a.id}')">编辑</button> <button onclick="regenerateAccountKey('${a.id}')">轮换 Key</button> <button onclick="removeAccount('${a.id}')">删除</button></td></tr>`}
+function deviceRow(d){return `<tr><td>${esc(d.device_id)}</td><td>${esc(d.key_prefix)}…</td><td>${d.enabled?'启用':'停用'}</td><td><button onclick="toggleDevice('${esc(d.device_id)}',${!d.enabled})">${d.enabled?'停用':'启用'}</button> <button onclick="regenerateDeviceKey('${esc(d.device_id)}')">轮换密钥</button> <button onclick="removeDevice('${esc(d.device_id)}')">删除</button></td></tr>`}
+function setDeviceOptions(select,selected=[]){select.innerHTML=registeredDevices.map(d=>`<option value="${esc(d.device_id)}">${esc(d.device_id)}${d.enabled?'':'（已停用）'}</option>`).join('');for(const option of select.options)option.selected=selected.includes(option.value)}
+function selectedDeviceIds(select){return Array.from(select.selectedOptions).map(option=>option.value)}
+function showSecret(text){$('secretMessage').textContent=text;$('secretMessage').classList.remove('hidden')}
+async function load(){try{const [a,d]=await Promise.all([api('/admin/api/accounts'),api('/admin/api/devices')]);registeredDevices=d.data;setDeviceOptions($('accountDevices'));$('deviceRows').innerHTML=d.data.map(deviceRow).join('');$('accountRows').innerHTML=a.data.map(accountRow).join('');$('loadError').textContent=''}catch(e){$('loadError').textContent=e.message}}
+async function createDevice(){try{const d=await api('/admin/api/devices',{method:'POST',body:JSON.stringify({device_id:$('newDeviceId').value})});showSecret('设备 '+d.device_id+' 的密钥（仅显示一次），请复制到 APK： '+d.device_key);$('newDeviceId').value='';await load()}catch(e){showSecret(e.message)}}
+async function toggleDevice(id,enabled){try{await api('/admin/api/devices/'+encodeURIComponent(id),{method:'PUT',body:JSON.stringify({enabled})});await load()}catch(e){alert(e.message)}}
+async function regenerateDeviceKey(id){if(!confirm('轮换后旧密钥和当前连接立即失效。继续？'))return;try{const d=await api('/admin/api/devices/'+encodeURIComponent(id)+'/regenerate-key',{method:'POST'});showSecret('设备 '+d.device_id+' 的新密钥（仅显示一次），请更新 APK： '+d.device_key)}catch(e){alert(e.message)}}
+async function removeDevice(id){if(!confirm('删除设备 '+id+'？已分配的 API 账号必须先移除此模型。'))return;try{await api('/admin/api/devices/'+encodeURIComponent(id),{method:'DELETE'});await load()}catch(e){alert(e.message)}}
+async function createAccount(){try{const d=await api('/admin/api/accounts',{method:'POST',body:JSON.stringify({name:$('name').value,device_ids:selectedDeviceIds($('accountDevices'))})});showSecret('API Key（仅显示一次）： '+d.api_key);$('name').value='';setDeviceOptions($('accountDevices'));await load()}catch(e){showSecret(e.message)}}
+async function toggleAccount(id,enabled){try{const d=await api('/admin/api/accounts/'+id);await api('/admin/api/accounts/'+id,{method:'PUT',body:JSON.stringify({...d,enabled})});await load()}catch(e){alert(e.message)}}
+async function editAccount(id){try{const a=await api('/admin/api/accounts/'+id);editingAccountId=id;$('editName').value=a.name;$('editEnabled').checked=a.enabled;setDeviceOptions($('editDevices'),a.device_ids);$('editDialog').showModal()}catch(e){alert(e.message)}}
+async function saveAccountEdit(){try{await api('/admin/api/accounts/'+editingAccountId,{method:'PUT',body:JSON.stringify({name:$('editName').value,device_ids:selectedDeviceIds($('editDevices')),enabled:$('editEnabled').checked})});$('editDialog').close();await load()}catch(e){alert(e.message)}}
+async function regenerateAccountKey(id){if(!confirm('轮换后旧 API Key 立即失效。继续？'))return;try{const d=await api('/admin/api/accounts/'+id+'/regenerate-key',{method:'POST'});showSecret('新 API Key（仅显示一次）： '+d.api_key)}catch(e){alert(e.message)}}
+async function removeAccount(id){if(!confirm('删除此 API 账号？'))return;try{await api('/admin/api/accounts/'+id,{method:'DELETE'});await load()}catch(e){alert(e.message)}}
 api('/admin/api/accounts').then(showApp).catch(showLogin);
 </script></main></body></html>"""
 
@@ -387,11 +479,11 @@ async def admin_account_get(account_id: str, request: Request) -> dict[str, Any]
 @app.post("/admin/api/accounts")
 async def admin_account_create(payload: AccountRequest, request: Request) -> dict[str, Any]:
     _require_admin(request)
+    device_ids = _validate_device_ids(payload.device_ids)
     try:
         account, api_key = accounts.create(
             name=payload.name,
-            model_name=payload.model_name,
-            device_id=payload.device_id,
+            device_ids=device_ids,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -405,13 +497,13 @@ async def admin_account_update(
     request: Request,
 ) -> dict[str, Any]:
     _require_admin(request)
+    device_ids = _validate_device_ids(payload.device_ids)
     try:
         account = accounts.update(
             account_id,
             name=payload.name,
-            model_name=payload.model_name,
             enabled=payload.enabled,
-            device_id=payload.device_id,
+            device_ids=device_ids,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="account not found") from exc
@@ -436,6 +528,74 @@ async def admin_account_delete(account_id: str, request: Request) -> dict[str, A
     if not accounts.delete(account_id):
         raise HTTPException(status_code=404, detail="account not found")
     return {"deleted": True, "id": account_id}
+
+
+@app.get("/admin/api/devices")
+async def admin_devices(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return {"data": [_device_json(device) for device in devices.list()]}
+
+
+@app.post("/admin/api/devices")
+async def admin_device_create(
+    payload: DeviceCreateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        device, device_key = devices.create(payload.device_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    accounts.migrate_legacy_device_assignments()
+    return _device_json(device, device_key)
+
+
+@app.put("/admin/api/devices/{device_id}")
+async def admin_device_update(
+    device_id: str,
+    payload: DeviceUpdateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    _require_admin(request)
+    device = devices.set_enabled(device_id, payload.enabled)
+    if device is None:
+        raise HTTPException(status_code=404, detail="device not found")
+    if not payload.enabled:
+        await manager.disconnect_device(device_id)
+    return _device_json(device)
+
+
+@app.post("/admin/api/devices/{device_id}/regenerate-key")
+async def admin_device_regenerate(device_id: str, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        device, device_key = devices.regenerate_key(device_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="device not found") from exc
+    await manager.disconnect_device(device_id)
+    return _device_json(device, device_key)
+
+
+@app.delete("/admin/api/devices/{device_id}")
+async def admin_device_delete(device_id: str, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    if devices.get(device_id) is None:
+        raise HTTPException(status_code=404, detail="device not found")
+    if accounts.device_is_assigned(device_id):
+        raise HTTPException(
+            status_code=409,
+            detail="device is assigned to an API account; remove those assignments first",
+        )
+    await manager.disconnect_device(device_id)
+    try:
+        if not devices.delete(device_id):
+            raise HTTPException(status_code=404, detail="device not found")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="device is assigned to an API account; remove those assignments first",
+        ) from exc
+    return {"deleted": True, "device_id": device_id}
 
 
 @app.websocket("/ws/device")

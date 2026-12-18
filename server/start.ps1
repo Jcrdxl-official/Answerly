@@ -7,7 +7,7 @@
 #   .\start.ps1 -Stop        停止后台进程
 #
 # 所有配置都可以用环境变量覆盖，例如:
-#   $env:RELAY_API_KEYS="sk-xxx"; .\start.ps1
+#   $env:RELAY_ADMIN_PASSWORD="strong-password"; .\start.ps1
 
 [CmdletBinding()]
 param(
@@ -25,10 +25,6 @@ $VenvDir = if ($env:RELAY_VENV) { $env:RELAY_VENV } else { '.venv' }
 $PidFile = '.server.pid'
 $LogFile = 'server.log'
 
-# 默认凭据，生产环境请务必用环境变量覆盖
-if (-not $env:RELAY_API_KEYS) { $env:RELAY_API_KEYS = 'dev-api-key' }
-if (-not $env:RELAY_DEVICE_KEYS) { $env:RELAY_DEVICE_KEYS = 'android-1:dev-device-key' }
-if (-not $env:RELAY_DEVICE_IDS) { $env:RELAY_DEVICE_IDS = 'android-1' }
 if (-not $env:RELAY_TASK_TIMEOUT_SECONDS) { $env:RELAY_TASK_TIMEOUT_SECONDS = '120' }
 if (-not $env:RELAY_HISTORY_DB) { $env:RELAY_HISTORY_DB = 'data/history.db' }
 if (-not $env:RELAY_HISTORY_LIMIT) { $env:RELAY_HISTORY_LIMIT = '500' }

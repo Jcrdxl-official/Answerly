@@ -20,6 +20,7 @@ class Account:
     model_name: str
     enabled: bool
     device_id: str | None
+    device_ids: tuple[str, ...]
     key_prefix: str
     created_at: int
     updated_at: int
@@ -31,6 +32,7 @@ class AccountStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
         with self._lock:
             self._conn.execute(
                 """
@@ -39,7 +41,7 @@ class AccountStore:
                     name TEXT NOT NULL,
                     api_key_hash TEXT NOT NULL UNIQUE,
                     key_prefix TEXT NOT NULL,
-                    model_name TEXT NOT NULL UNIQUE,
+                    model_name TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     device_id TEXT,
                     created_at INTEGER NOT NULL,
@@ -47,7 +49,62 @@ class AccountStore:
                 )
                 """
             )
+            self._remove_legacy_model_unique_locked()
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS account_devices (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    device_id TEXT NOT NULL REFERENCES devices(device_id),
+                    PRIMARY KEY (account_id, device_id)
+                )
+                """
+            )
             self._conn.commit()
+
+    def _remove_legacy_model_unique_locked(self) -> None:
+        indexes = self._conn.execute("PRAGMA index_list(accounts)").fetchall()
+        for index in indexes:
+            if not index["unique"]:
+                continue
+            columns = self._conn.execute(
+                f"PRAGMA index_info({index['name']})"
+            ).fetchall()
+            if [column["name"] for column in columns] != ["model_name"]:
+                continue
+            try:
+                self._conn.execute("BEGIN")
+                self._conn.execute(
+                    """
+                    CREATE TABLE accounts_new (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        api_key_hash TEXT NOT NULL UNIQUE,
+                        key_prefix TEXT NOT NULL,
+                        model_name TEXT NOT NULL DEFAULT '',
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        device_id TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO accounts_new
+                        (id, name, api_key_hash, key_prefix, model_name, enabled,
+                         device_id, created_at, updated_at)
+                    SELECT id, name, api_key_hash, key_prefix, model_name, enabled,
+                           device_id, created_at, updated_at
+                    FROM accounts
+                    """
+                )
+                self._conn.execute("DROP TABLE accounts")
+                self._conn.execute("ALTER TABLE accounts_new RENAME TO accounts")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            break
 
     @staticmethod
     def hash_key(api_key: str) -> str:
@@ -56,6 +113,10 @@ class AccountStore:
     @staticmethod
     def generate_key() -> str:
         return f"ak-{secrets.token_urlsafe(32)}"
+
+    @staticmethod
+    def key_prefix(api_key: str) -> str:
+        return api_key[:4] if len(api_key) > 4 else "****"
 
     @staticmethod
     def validate_name(value: str, field: str = "name") -> str:
@@ -72,39 +133,44 @@ class AccountStore:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
 
-    def ensure_legacy_accounts(self, api_keys: set[str], model_id: str) -> None:
+    def ensure_legacy_accounts(self, api_keys: set[str]) -> None:
         if self.count() > 0:
             return
         for index, api_key in enumerate(sorted(api_keys)):
-            if not api_key:
+            if not api_key or self.find_by_key(api_key) is not None:
                 continue
-            model_name = model_id if index == 0 else f"{model_id}-{index + 1}"
-            if self.find_by_key(api_key) is not None:
-                continue
-            while self.find_by_model(model_name) is not None:
-                index += 1
-                model_name = f"{model_id}-{index + 1}"
             self.create(
                 name=f"legacy-{index + 1}",
-                model_name=model_name,
+                device_ids=[],
                 api_key=api_key,
             )
+
+    def migrate_legacy_device_assignments(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO account_devices (account_id, device_id)
+                SELECT accounts.id, accounts.device_id
+                FROM accounts
+                JOIN devices ON devices.device_id = accounts.device_id
+                WHERE accounts.device_id IS NOT NULL AND accounts.device_id != ''
+                """
+            )
+            self._conn.commit()
 
     def create(
         self,
         *,
         name: str,
-        model_name: str,
+        device_ids: list[str],
         api_key: str | None = None,
-        device_id: str | None = None,
     ) -> tuple[Account, str]:
         name = self.validate_name(name)
-        model_name = self.validate_model_name(model_name)
         api_key = api_key or self.generate_key()
         if not api_key.strip():
             raise ValueError("api_key must not be empty")
-        now = int(time.time())
         account_id = str(uuid.uuid4())
+        now = int(time.time())
         try:
             with self._lock:
                 self._conn.execute(
@@ -112,22 +178,23 @@ class AccountStore:
                     INSERT INTO accounts
                         (id, name, api_key_hash, key_prefix, model_name, enabled,
                          device_id, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, '', 1, NULL, ?, ?)
                     """,
                     (
                         account_id,
                         name,
                         self.hash_key(api_key),
-                        api_key[:10],
-                        model_name,
-                        device_id,
+                        self.key_prefix(api_key),
                         now,
                         now,
                     ),
                 )
+                self._replace_device_ids_locked(account_id, device_ids)
                 self._conn.commit()
         except sqlite3.IntegrityError as exc:
-            raise ValueError("api_key or model_name already exists") from exc
+            with self._lock:
+                self._conn.rollback()
+            raise ValueError("api_key or device assignment already exists") from exc
         account = self.get(account_id)
         assert account is not None
         return account, api_key
@@ -166,28 +233,30 @@ class AccountStore:
         account_id: str,
         *,
         name: str,
-        model_name: str,
+        device_ids: list[str],
         enabled: bool,
-        device_id: str | None,
     ) -> Account:
         name = self.validate_name(name)
-        model_name = self.validate_model_name(model_name)
         now = int(time.time())
         try:
             with self._lock:
                 cursor = self._conn.execute(
                     """
                     UPDATE accounts
-                    SET name = ?, model_name = ?, enabled = ?, device_id = ?, updated_at = ?
+                    SET name = ?, enabled = ?, model_name = '', device_id = NULL, updated_at = ?
                     WHERE id = ?
                     """,
-                    (name, model_name, int(enabled), device_id or None, now, account_id),
+                    (name, int(enabled), now, account_id),
                 )
                 if cursor.rowcount == 0:
+                    self._conn.rollback()
                     raise KeyError(account_id)
+                self._replace_device_ids_locked(account_id, device_ids)
                 self._conn.commit()
         except sqlite3.IntegrityError as exc:
-            raise ValueError("model_name already exists") from exc
+            with self._lock:
+                self._conn.rollback()
+            raise ValueError("device assignment does not exist") from exc
         account = self.get(account_id)
         assert account is not None
         return account
@@ -202,14 +271,23 @@ class AccountStore:
                 SET api_key_hash = ?, key_prefix = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (self.hash_key(api_key), api_key[:10], now, account_id),
+                (self.hash_key(api_key), self.key_prefix(api_key), now, account_id),
             )
             if cursor.rowcount == 0:
+                self._conn.rollback()
                 raise KeyError(account_id)
             self._conn.commit()
         account = self.get(account_id)
         assert account is not None
         return account, api_key
+
+    def device_is_assigned(self, device_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM account_devices WHERE device_id = ? LIMIT 1",
+                (device_id,),
+            ).fetchone()
+        return row is not None
 
     def delete(self, account_id: str) -> bool:
         with self._lock:
@@ -219,14 +297,28 @@ class AccountStore:
             self._conn.commit()
         return cursor.rowcount > 0
 
-    @staticmethod
-    def _row(row: sqlite3.Row) -> Account:
+    def _replace_device_ids_locked(self, account_id: str, device_ids: list[str]) -> None:
+        self._conn.execute(
+            "DELETE FROM account_devices WHERE account_id = ?", (account_id,)
+        )
+        self._conn.executemany(
+            "INSERT INTO account_devices (account_id, device_id) VALUES (?, ?)",
+            [(account_id, device_id) for device_id in dict.fromkeys(device_ids)],
+        )
+
+    def _row(self, row: sqlite3.Row) -> Account:
+        with self._lock:
+            device_rows = self._conn.execute(
+                "SELECT device_id FROM account_devices WHERE account_id = ? ORDER BY device_id",
+                (row["id"],),
+            ).fetchall()
         return Account(
             id=row["id"],
             name=row["name"],
             model_name=row["model_name"],
             enabled=bool(row["enabled"]),
             device_id=row["device_id"],
+            device_ids=tuple(item["device_id"] for item in device_rows),
             key_prefix=row["key_prefix"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],

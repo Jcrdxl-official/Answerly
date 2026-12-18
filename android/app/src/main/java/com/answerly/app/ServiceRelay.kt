@@ -6,6 +6,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -29,6 +35,7 @@ class ServiceRelay : Service() {
         const val ACTION_CLAIM = "com.answerly.app.action.CLAIM"
         const val ACTION_RESULT = "com.answerly.app.action.RESULT"
         const val ACTION_UPDATE_AUTO_REPLY = "com.answerly.app.action.UPDATE_AUTO_REPLY"
+        const val ACTION_UPDATE_FLOATING_WINDOW = "com.answerly.app.action.UPDATE_FLOATING_WINDOW"
 
         const val EXTRA_URL = "url"
         const val EXTRA_DEVICE_ID = "device_id"
@@ -81,6 +88,16 @@ class ServiceRelay : Service() {
             )
         }
 
+        fun setFloatingWindowEnabled(context: Context, enabled: Boolean) {
+            val preferences = Prefs.get(context)
+            preferences.edit().putBoolean("floating_window_enabled", enabled).apply()
+            if (!preferences.getBoolean("relay_enabled", false)) return
+            start(
+                context,
+                Intent(context, ServiceRelay::class.java).setAction(ACTION_UPDATE_FLOATING_WINDOW)
+            )
+        }
+
         private fun start(context: Context, intent: Intent) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -93,8 +110,10 @@ class ServiceRelay : Service() {
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var socket: WebSocket? = null
+    private lateinit var floatingWindow: FloatingWindowController
     private var url: String = ""
     private var deviceId: String = ""
     private var deviceKey: String = ""
@@ -108,6 +127,7 @@ class ServiceRelay : Service() {
     override fun onCreate() {
         super.onCreate()
         Notifications.ensureChannel(this)
+        floatingWindow = FloatingWindowController(this)
         val prefs = Prefs.get(this)
         url = prefs.getString("url", "").orEmpty()
         deviceId = prefs.getString("device_id", "").orEmpty()
@@ -115,9 +135,19 @@ class ServiceRelay : Service() {
         autoReplyEnabled = prefs.getBoolean("auto_reply_enabled", false)
         autoReplyContent = prefs.getString("auto_reply_content", "").orEmpty()
         startInForeground(getString(R.string.status_connecting))
+        serviceScope.launch {
+            combine(AppState.isForeground, RelayState.status) { _, _ -> Unit }
+                .collect { syncFloatingWindow() }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            val relayEnabled = Prefs.get(this).getBoolean("relay_enabled", false)
+            if (relayEnabled && url.isNotEmpty() && deviceKey.isNotEmpty()) openSocket()
+            syncFloatingWindow()
+            return START_STICKY
+        }
         when (intent?.action) {
             ACTION_CONNECT -> {
                 url = intent.getStringExtra(EXTRA_URL).orEmpty()
@@ -153,6 +183,10 @@ class ServiceRelay : Service() {
                 autoReplyContent = intent.getStringExtra(EXTRA_CONTENT).orEmpty()
                 sendAutoReplyConfig()
             }
+            ACTION_UPDATE_FLOATING_WINDOW -> {
+                if (socket == null && url.isNotEmpty() && deviceKey.isNotEmpty()) openSocket()
+                syncFloatingWindow()
+            }
         }
         return START_STICKY
     }
@@ -166,6 +200,8 @@ class ServiceRelay : Service() {
         stopped = true
         socket?.close(1000, "service destroyed")
         socket = null
+        serviceScope.cancel()
+        floatingWindow.remove()
         httpClient.dispatcher.executorService.shutdown()
         RelayState.setStatus(RelayState.Status.DISCONNECTED)
         super.onDestroy()
@@ -187,6 +223,14 @@ class ServiceRelay : Service() {
     private fun updateServiceNotification(text: String) {
         val manager = getSystemService(android.app.NotificationManager::class.java) ?: return
         manager.notify(Notifications.ID_SERVICE, Notifications.buildServiceNotification(this, text))
+    }
+
+    private fun syncFloatingWindow() {
+        floatingWindow.update(
+            enabled = Prefs.get(this).getBoolean("floating_window_enabled", false),
+            appInForeground = AppState.isForeground.value,
+            status = RelayState.status.value
+        )
     }
 
     private fun openSocket() {
@@ -238,16 +282,28 @@ class ServiceRelay : Service() {
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 RelayState.setStatus(RelayState.Status.DISCONNECTED)
                 updateServiceNotification(getString(R.string.status_disconnected))
-                Notifications.notifyDisconnected(this@ServiceRelay, t.message ?: response?.message ?: "")
-                scheduleReconnect()
+                val authenticationFailed = response?.code == 401 || response?.code == 403
+                val reason = if (authenticationFailed) {
+                    getString(R.string.device_auth_failed)
+                } else {
+                    t.message ?: response?.message.orEmpty()
+                }
+                Notifications.notifyDisconnected(this@ServiceRelay, reason)
+                if (!authenticationFailed) scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 RelayState.setStatus(RelayState.Status.DISCONNECTED)
                 updateServiceNotification(getString(R.string.status_disconnected))
                 if (code != 1000) {
-                    Notifications.notifyDisconnected(this@ServiceRelay, reason)
-                    scheduleReconnect()
+                    val authenticationFailed = code == 4003 || code == 4401
+                    val message = if (authenticationFailed) {
+                        getString(R.string.device_auth_failed)
+                    } else {
+                        reason
+                    }
+                    Notifications.notifyDisconnected(this@ServiceRelay, message)
+                    if (!authenticationFailed) scheduleReconnect()
                 }
             }
         })

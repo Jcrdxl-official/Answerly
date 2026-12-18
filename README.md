@@ -13,7 +13,7 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 
 ## 聊天记录
 
-服务端会把每次完成的请求（人工回答或离线自动回复）写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改，最多保留 `RELAY_HISTORY_LIMIT` 条，默认 500）。
+服务端会把每次完成的模型请求写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改，最多保留 `RELAY_HISTORY_LIMIT` 条，默认 500）。
 
 同一个账号下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。因此历史列表里一个对话只出现一次。用 API Key 访问时，记录按账号隔离；设备密钥访问历史接口时可查看所有账号的记录。
 
@@ -26,9 +26,9 @@ Android 客户端首页的“聊天”页会平铺展示全部历史记录，点
 
 ## API 账号管理
 
-服务端的 `/admin` 页面可管理 API 账号：创建、编辑、启用/停用、删除账号，以及轮换 API Key。每个账号有自己的模型名；调用 `/v1/models` 会返回该 API Key 对应的模型，聊天请求中的 `model` 必须与之匹配。管理员登录配置为 `RELAY_ADMIN_USERNAME` 和 `RELAY_ADMIN_PASSWORD`。
+服务端的 `/admin` 页面可登记设备并生成设备密钥，也可创建、编辑、启用/停用、删除 API 账号及轮换 API Key。设备密钥和 API Key 仅在创建或轮换时显示一次；服务端只保存密钥哈希。编辑 API 账号时可勾选多个设备作为可用模型，模型名就是设备 ID。`/v1/models` 只返回该 API Key 获准使用的设备模型；聊天请求会严格发送到所选设备，不会广播或回退到其他设备。
 
-生产环境请设置强管理员密码、API Key 和设备密钥，不要将任何真实凭据提交到 Git。启动脚本可从 `server/.answerly-runtime.env` 加载本地运行配置；该文件应仅允许服务账号读取，且不应上传。
+API Key 和设备密钥在 `/admin` 中生成与管理。请为管理页面设置强密码，并通过 HTTPS 访问；APK 连接公网服务时使用 `wss://`，避免明文 WebSocket 暴露设备密钥。不要将真实凭据提交到 Git。旧版 `RELAY_API_KEYS` 和 `RELAY_DEVICE_KEYS` 环境变量可用于引导导入现有凭据：已有数据库记录不会被覆盖；完成导入后可从运行配置中移除旧密钥。
 
 ## 快速启动服务端
 
@@ -47,15 +47,12 @@ chmod +x start.sh
 ./start.sh --stop       # 停止后台进程
 ```
 
-Linux/macOS 启动脚本会自动创建 `.venv`、安装依赖并创建 `data/` 目录。Linux/macOS 下必须通过环境变量或 `server/.answerly-runtime.env` 提供 `RELAY_API_KEYS` 和 `RELAY_DEVICE_KEYS`；启动脚本不会回退到开发默认密钥。
+Linux/macOS 启动脚本会自动创建 `.venv`、安装依赖并创建 `data/` 目录。API Key 与设备凭据无需在启动前预设，登录 `/admin` 即可创建。生产环境应通过环境变量或 `server/.answerly-runtime.env` 配置强管理员凭据：
 
 例如，复制并编辑本地配置文件（不要提交真实密钥）：
 
 ```bash
 cat > .answerly-runtime.env <<'EOF'
-RELAY_API_KEYS=replace-with-a-long-random-api-key
-RELAY_DEVICE_KEYS=android-1:replace-with-a-long-random-device-key
-RELAY_DEVICE_IDS=android-1
 RELAY_ADMIN_USERNAME=admin
 RELAY_ADMIN_PASSWORD=replace-with-a-strong-password
 EOF
@@ -121,9 +118,7 @@ cd server
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-export RELAY_API_KEYS="dev-api-key"
-export RELAY_DEVICE_KEYS="android-1:dev-device-key"
-export RELAY_DEVICE_IDS="android-1"
+export RELAY_ADMIN_PASSWORD="replace-with-a-strong-password"
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
@@ -131,9 +126,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `RELAY_API_KEYS` | 必填 | 允许调用 `/v1/*` 的 API Key，逗号分隔 |
-| `RELAY_DEVICE_KEYS` | 必填 | 设备 ID 与设备密钥，格式 `id:key`，逗号分隔 |
-| `RELAY_DEVICE_IDS` | 由 `RELAY_DEVICE_KEYS` 推导 | 允许连接的设备 ID |
+| `RELAY_API_KEYS` | 空 | 可选的旧版 API Key 引导导入；仅在账号数据库为空时导入，导入账号需在管理页分配设备 |
+| `RELAY_DEVICE_KEYS` | 空 | 可选的旧版设备密钥引导导入，格式 `id:key`，逗号分隔；同 ID 的数据库凭据优先 |
 | `RELAY_TASK_TIMEOUT_SECONDS` | `120` | 单个任务等待人工回答的超时秒数 |
 | `RELAY_HISTORY_DB` | `data/history.db` | SQLite 历史库路径 |
 | `RELAY_HISTORY_LIMIT` | `500` | 历史记录最大保留条数 |
@@ -143,9 +137,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `RELAY_HOST` / `RELAY_PORT` | `0.0.0.0` / `8000` | 仅启动脚本使用 |
 | `RELAY_PIP_INDEX` | 空 | 仅启动脚本使用，指定 pip 镜像源，例如 `https://pypi.tuna.tsinghua.edu.cn/simple` |
 
-使用 Docker（服务名 answerly-server）：
+使用 Docker（服务名 answerly-server；SQLite 数据保存在 Docker 命名卷 `answerly_data` 中）。生产部署请先设置强管理员密码：
 
 ```bash
+export RELAY_ADMIN_PASSWORD="replace-with-a-strong-password"
 docker compose up --build
 ```
 
@@ -154,10 +149,13 @@ docker compose up --build
 用 Android Studio 打开 `android/`，连接设备或模拟器后运行 `app`。在设置区域填写：
 
 - 服务端 WebSocket 地址，例如 `ws://10.0.2.2:8000/ws/device`
-- 设备 ID：`android-1`
-- 设备密钥：部署时配置的设备密钥
+- 设备 ID 与设备密钥：在服务端 `/admin` 登记设备后，将设备 ID 和新生成的设备密钥填入 APK
 
-服务端 API Key 通过 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>` 发送。请使用管理员创建或轮换后取得的 API Key。
+设置页可启用后台悬浮窗，查看连接状态并快速返回应用；Android 会要求用户授予“显示在其他应用上层”权限。悬浮窗和前台服务不能保证绕过系统或厂商的后台限制，仍建议按设备提示关闭电池优化并允许自启动。
+
+APK 会将设备 ID 放在 WebSocket 查询参数中，并在 `X-Device-Key` 请求头发送设备密钥。服务端按 ID 与密钥进行配对认证。认证失败时 APK 会停止自动重试；通知权限开启时会提示检查配置。密钥轮换后需将新密钥填入 APK 并重新连接。
+
+服务端 API Key 通过 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>` 发送。请使用管理员创建或轮换后取得的 API Key。每个 API 账号可配置多个已登记设备模型；离线设备仍会出现在模型列表，调用会等待该设备上线或达到超时，不会发送给其他 APK。未分配设备的旧 API 账号需在管理页重新勾选模型。
 
 ## 最小验证
 
@@ -167,7 +165,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-测试覆盖模型列表、API Key 鉴权、设备 WebSocket 认证、端到端非流式回答和任务超时。
+测试覆盖模型授权、API Key 鉴权、设备 WebSocket 认证、密钥轮换、定向任务投递、离线排队、端到端回答和任务超时。
 
 ## 下载
 

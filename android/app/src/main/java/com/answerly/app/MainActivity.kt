@@ -3,8 +3,10 @@
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -59,7 +61,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsPage: View
     private lateinit var notifyNewTaskSwitch: com.google.android.material.materialswitch.MaterialSwitch
     private lateinit var notifyDisconnectSwitch: com.google.android.material.materialswitch.MaterialSwitch
+    private lateinit var floatingWindowSwitch: com.google.android.material.materialswitch.MaterialSwitch
     private var pendingOpenTaskId: String? = null
+    private var awaitingOverlayPermission = false
+    private var updatingFloatingWindowSwitch = false
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -96,7 +101,22 @@ class MainActivity : AppCompatActivity() {
         settingsPage = findViewById(R.id.settingsPage)
         notifyNewTaskSwitch = findViewById(R.id.notifyNewTaskSwitch)
         notifyDisconnectSwitch = findViewById(R.id.notifyDisconnectSwitch)
+        floatingWindowSwitch = findViewById(R.id.floatingWindowSwitch)
         loadPreferences()
+        floatingWindowSwitch.isChecked =
+            preferences.getBoolean("floating_window_enabled", false)
+        floatingWindowSwitch.setOnCheckedChangeListener { _, checked ->
+            if (updatingFloatingWindowSwitch) return@setOnCheckedChangeListener
+            if (checked && !Settings.canDrawOverlays(this)) {
+                awaitingOverlayPermission = true
+                updatingFloatingWindowSwitch = true
+                floatingWindowSwitch.isChecked = false
+                updatingFloatingWindowSwitch = false
+                requestOverlayPermission()
+            } else {
+                ServiceRelay.setFloatingWindowEnabled(this, checked)
+            }
+        }
         setupNotifications()
         observeRelay()
         handleOpenTaskIntent(intent)
@@ -145,6 +165,42 @@ class MainActivity : AppCompatActivity() {
         }
 
         loadHistory()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!::floatingWindowSwitch.isInitialized) return
+
+        val savedEnabled = preferences.getBoolean("floating_window_enabled", false)
+        val permissionGranted = Settings.canDrawOverlays(this)
+        val enabled = if (awaitingOverlayPermission) {
+            permissionGranted
+        } else {
+            savedEnabled && permissionGranted
+        }
+        if (enabled != savedEnabled) {
+            ServiceRelay.setFloatingWindowEnabled(this, enabled)
+        }
+        updatingFloatingWindowSwitch = true
+        floatingWindowSwitch.isChecked = enabled
+        updatingFloatingWindowSwitch = false
+
+        if (awaitingOverlayPermission && !permissionGranted) {
+            status.text = getString(R.string.floating_permission_denied)
+        }
+        awaitingOverlayPermission = false
+    }
+
+    private fun requestOverlayPermission() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        try {
+            startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            status.text = getString(R.string.floating_permission_unavailable)
+        }
     }
 
     private fun requestIgnoreBatteryOptimizations() {

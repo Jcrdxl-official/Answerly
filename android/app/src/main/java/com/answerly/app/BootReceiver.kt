@@ -12,6 +12,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         val prefs = Prefs.get(context)
+        if (!prefs.getBoolean("relay_enabled", false)) return
         val url = prefs.getString("url", "").orEmpty()
         val deviceId = prefs.getString("device_id", "").orEmpty()
         val deviceKey = prefs.getString("device_key", "").orEmpty()

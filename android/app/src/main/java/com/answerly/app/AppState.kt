@@ -3,6 +3,8 @@ package com.answerly.app
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Tracks whether any activity of the app is currently visible.
@@ -11,9 +13,8 @@ import android.os.Bundle
  * user is not interrupted by a banner for a question they can already see.
  */
 object AppState : Application.ActivityLifecycleCallbacks {
-    @Volatile
-    var isForeground: Boolean = false
-        private set
+    private val foregroundState = MutableStateFlow(false)
+    val isForeground = foregroundState.asStateFlow()
 
     private var startedActivities = 0
 
@@ -23,12 +24,12 @@ object AppState : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityStarted(activity: Activity) {
         startedActivities++
-        isForeground = true
+        foregroundState.value = true
     }
 
     override fun onActivityStopped(activity: Activity) {
         startedActivities = (startedActivities - 1).coerceAtLeast(0)
-        isForeground = startedActivities > 0
+        foregroundState.value = startedActivities > 0
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit

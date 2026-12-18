@@ -5,7 +5,7 @@
 ### `GET /v1/models`
 
 Requires `Authorization: Bearer <api-key>` or `X-API-Key: <api-key>`.
-Each API key is associated with one account and model name, so this endpoint returns the model available to that key.
+Each API key is associated with an allowlist of registered devices. Each device ID is its model name. The endpoint returns every enabled device assigned to that API account, including devices that are currently offline.
 
 Response:
 
@@ -14,7 +14,7 @@ Response:
   "object": "list",
   "data": [
     {
-      "id": "account-model",
+      "id": "android-1",
       "object": "model",
       "created": 0,
       "owned_by": "answerly"
@@ -25,13 +25,15 @@ Response:
 
 ### `POST /v1/chat/completions`
 
-The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. The `model` must match the model associated with the API key. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
+The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. The `model` must be a device ID returned by `/v1/models` for this API key. The server sends the task only to that device; it never broadcasts the conversation or falls back to another device. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
 
-The server keeps each HTTP request as an independent queued task. If no device is connected when a request arrives, the request remains queued and waits for a device to connect. The request waits until its task is claimed and answered, or until `RELAY_TASK_TIMEOUT_SECONDS` is reached (HTTP 504). If a device disconnects after claiming a task, that task returns to the waiting list when a device reconnects.
+The server keeps each HTTP request as an independent queued task. If the selected device is offline when a request arrives, the request remains queued for that device and waits until it connects. The request waits until its task is claimed and answered, or until `RELAY_TASK_TIMEOUT_SECONDS` is reached (HTTP 504). If the selected device disconnects after claiming a task, that task returns to its waiting list when the same device reconnects.
 
 ### API account administration
 
-The `/admin` page is protected by the administrator username and password configured with `RELAY_ADMIN_USERNAME` and `RELAY_ADMIN_PASSWORD`. It can create, edit, enable/disable, delete, and regenerate API account keys. Account keys are shown when created or regenerated; keep them private and configure strong administrator credentials in production.
+The `/admin` page is protected by the administrator username and password configured with `RELAY_ADMIN_USERNAME` and `RELAY_ADMIN_PASSWORD`. It can register, enable/disable, delete, and rotate devices, and create, edit, enable/disable, delete, and regenerate API accounts. Each API account can be assigned multiple device models. Device keys and API keys are shown only when created or rotated; the server stores only their hashes. Copy device credentials into the matching APK. Rotating a device key closes its existing WebSocket connection. Configure a strong administrator password and use HTTPS in production.
+
+On startup, each `RELAY_DEVICE_KEYS` device ID is processed at most once. Entries seed missing devices but never override SQLite credentials; an import marker also prevents a deleted legacy device from reappearing on the next restart. These variables are a migration/bootstrap path, not an override for credentials managed in `/admin`. Existing API accounts retain their keys; legacy account-device assignments are migrated when the device is registered. An account with no assigned devices exposes an empty model list until an administrator assigns one or more devices.
 
 ## Device WebSocket
 
@@ -41,9 +43,9 @@ Connect to:
 ws://host:8000/ws/device?device_id=android-1
 ```
 
-Send the device key in `X-Device-Key` or `Authorization: Bearer <device-key>`.
+Send the device key in `X-Device-Key` or `Authorization: Bearer <device-key>`. The Android client sends the ID as the `device_id` query parameter and the paired key in `X-Device-Key`. Authentication requires an enabled registered ID and its matching key; disabled devices and rotated keys cannot establish a connection.
 
-The server sends the current waiting list:
+The server sends only tasks targeted to this device:
 
 ```json
 {
@@ -51,7 +53,7 @@ The server sends the current waiting list:
   "tasks": [
     {
       "task_id": "uuid",
-      "model": "answerly",
+      "model": "android-1",
       "messages": [{"role": "user", "content": "Hello"}],
       "created": 1730000000
     }
@@ -111,7 +113,7 @@ The server accepts JPEG, PNG, and WebP images, up to 5 images per reply, 10 MB p
 
 ## Chat history
 
-Every completed request (manual answer or offline auto-reply) is persisted in SQLite.
+Every completed model-targeted request is persisted in SQLite.
 
 Entries are grouped by account and conversation: the conversation key is based on the SHA-256 of the first `user` message text, and each API account has its own conversation namespace. Follow-up requests in the same account and conversation update the existing row (its `messages` and `response` are replaced with the newest values) instead of creating a new one. The list is ordered by `updated_at` descending.
 
@@ -128,7 +130,7 @@ Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a devi
     {
       "id": "uuid",
       "created_at": 1730000000,
-      "model": "answerly",
+      "model": "android-1",
       "messages": [{"role": "user", "content": "Hello"}],
       "response": "Hello from a person",
       "finish_reason": "stop",
@@ -170,7 +172,7 @@ The server replies with `{"type": "history_list", "data": [...]}`.
 
 Both trigger the same broadcasts as the HTTP endpoints, so every connected client stays in sync.
 
-### Offline auto-reply
+### Offline auto-reply configuration
 
 The Android client may send the following message after connecting:
 
@@ -182,4 +184,4 @@ The Android client may send the following message after connecting:
 }
 ```
 
-The server stores the configuration by device ID. When no Android device is connected and an enabled non-empty auto-reply exists, a chat completion request immediately returns that content in the normal OpenAI-compatible response. When a device is connected, requests continue to use the manual task queue.
+The server stores the configuration by device ID for compatibility. Model-targeted API requests always queue for the selected device until it connects or the request times out; this setting is not used as an API fallback.

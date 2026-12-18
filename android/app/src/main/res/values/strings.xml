@@ -6,6 +6,7 @@
     <string name="status_connecting">正在连接…</string>
     <string name="status_connected">已连接，等待问题</string>
     <string name="status_connect_failed">连接断开</string>
+    <string name="device_auth_failed">设备 ID 或密钥无效，或设备已停用；请检查管理页面配置。</string>
     <string name="status_claiming">正在领取问题…</string>
     <string name="status_answer_sent">回答已发送，等待问题</string>
     <string name="status_task_taken">该问题已被领取或已失效</string>
@@ -84,6 +85,13 @@
     <string name="background_autostart">打开自启动设置</string>
     <string name="background_battery_done">已关闭电池优化</string>
     <string name="background_autostart_missing">未找到自启动设置，请在系统设置中手动允许后台运行</string>
+    <string name="floating_window_title">在其他应用前台时显示悬浮窗</string>
+    <string name="floating_window_hint">需授权“显示在其他应用上层”。小窗显示连接状态，点击可返回 Answerly；系统或厂商省电策略仍可能中断后台连接。</string>
+    <string name="floating_status_connected">已连接</string>
+    <string name="floating_status_connecting">连接中</string>
+    <string name="floating_status_disconnected">已断开</string>
+    <string name="floating_permission_denied">未授予悬浮窗权限</string>
+    <string name="floating_permission_unavailable">无法打开悬浮窗权限设置</string>
 
     <string name="delete">删除</string>
     <string name="cancel">取消</string>

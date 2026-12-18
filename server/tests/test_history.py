@@ -2,7 +2,6 @@ import os
 
 os.environ.setdefault("RELAY_API_KEYS", "test-api-key")
 os.environ.setdefault("RELAY_DEVICE_KEYS", "test-device:test-device-key")
-os.environ.setdefault("RELAY_DEVICE_IDS", "test-device")
 os.environ.setdefault("RELAY_TASK_TIMEOUT_SECONDS", "0.05")
 
 import pytest

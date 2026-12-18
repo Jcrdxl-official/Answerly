@@ -9,7 +9,7 @@
 #   ./start.sh --help       show this help
 #
 # All settings can be overridden with environment variables, e.g.:
-#   RELAY_API_KEYS=sk-xxx RELAY_DEVICE_KEYS=android-1:key ./start.sh
+#   RELAY_ADMIN_PASSWORD=strong-password ./start.sh
 
 set -euo pipefail
 
@@ -26,12 +26,6 @@ VENV_DIR="${RELAY_VENV:-.venv}"
 PID_FILE=".server.pid"
 LOG_FILE="server.log"
 
-# Require runtime credentials instead of falling back to development defaults.
-: "${RELAY_API_KEYS:?Set RELAY_API_KEYS in .answerly-runtime.env}"
-export RELAY_API_KEYS
-: "${RELAY_DEVICE_KEYS:?Set RELAY_DEVICE_KEYS in .answerly-runtime.env}"
-export RELAY_DEVICE_KEYS
-export RELAY_DEVICE_IDS="${RELAY_DEVICE_IDS:-android-1}"
 export RELAY_TASK_TIMEOUT_SECONDS="${RELAY_TASK_TIMEOUT_SECONDS:-120}"
 export RELAY_HISTORY_DB="${RELAY_HISTORY_DB:-data/history.db}"
 export RELAY_HISTORY_LIMIT="${RELAY_HISTORY_LIMIT:-500}"

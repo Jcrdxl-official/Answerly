@@ -32,6 +32,7 @@ class QueuedTask:
     task_id: str
     account_id: str | None
     account_name: str | None
+    target_device_id: str | None
     model: str
     messages: list[dict[str, Any]]
     created: int
@@ -77,7 +78,7 @@ class TaskManager:
                 except Exception:
                     pass
             self._devices[device_id] = websocket
-            await self._send_available_locked(websocket)
+            await self._send_available_locked(device_id, websocket)
 
     async def disconnect(self, device_id: str, websocket: WebSocket | Any) -> None:
         async with self._lock:
@@ -89,8 +90,28 @@ class TaskManager:
                     task.device_id = None
                     task.websocket = None
 
+    async def disconnect_device(self, device_id: str) -> None:
+        async with self._lock:
+            websocket = self._devices.pop(device_id, None)
+            if websocket is None:
+                return
+            for task in self._tasks.values():
+                if task.websocket is websocket and task.status == "claimed":
+                    task.status = "waiting"
+                    task.device_id = None
+                    task.websocket = None
+            try:
+                await websocket.close(code=4003, reason="device disabled or key rotated")
+            except Exception:
+                pass
+
     async def dispatch(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-        automatic = await self.auto_reply_if_offline(payload)
+        target_device_id = payload.get("target_device_id")
+        automatic = (
+            None
+            if target_device_id is not None
+            else await self.auto_reply_if_offline(payload)
+        )
         if automatic is not None:
             self._record_history(
                 entry_id=automatic["task_id"],
@@ -110,6 +131,7 @@ class TaskManager:
                 task_id=task_id,
                 account_id=payload.get("account_id"),
                 account_name=payload.get("account_name"),
+                target_device_id=target_device_id,
                 model=payload["model"],
                 messages=payload["messages"],
                 created=int(time.time()),
@@ -164,6 +186,8 @@ class TaskManager:
                 return "not_found"
             if task.status != "waiting":
                 return "unavailable"
+            if task.target_device_id is not None and task.target_device_id != device_id:
+                return "wrong_device"
             if self._devices.get(device_id) is not websocket:
                 return "not_connected"
             if any(
@@ -182,6 +206,7 @@ class TaskManager:
             if (
                 task is None
                 or task.status != "claimed"
+                or task.target_device_id not in (None, device_id)
                 or task.device_id != device_id
                 or task.websocket is not websocket
                 or task.future.done()
@@ -255,10 +280,12 @@ class TaskManager:
             except Exception:
                 pass
     async def _broadcast_available_locked(self) -> None:
-        for websocket in list(self._devices.values()):
-            await self._send_available_locked(websocket)
+        for device_id, websocket in list(self._devices.items()):
+            await self._send_available_locked(device_id, websocket)
 
-    async def _send_available_locked(self, websocket: WebSocket | Any) -> None:
+    async def _send_available_locked(
+        self, device_id: str, websocket: WebSocket | Any
+    ) -> None:
         tasks = [
             {
                 "task_id": task.task_id,
@@ -270,6 +297,7 @@ class TaskManager:
             }
             for task in self._tasks.values()
             if task.status == "waiting"
+            and task.target_device_id in (None, device_id)
         ]
         try:
             await websocket.send_json({"type": "task_available", "tasks": tasks})
