@@ -74,12 +74,34 @@ def _require_history_access(
     authorization: str | None,
     x_api_key: str | None,
     x_device_key: str | None,
-) -> Account | None:
+    requested_device_id: str | None,
+) -> str:
     account = accounts.find_by_key(_token(authorization, x_api_key) or "")
     if account is not None and account.enabled:
-        return account
-    if x_device_key and devices.find_by_key(x_device_key) is not None:
-        return None
+        if not requested_device_id:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": "device_id is required for API-key history access",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        if requested_device_id not in account.device_ids:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"message": "device is not allowed", "type": "permission_error"}},
+            )
+        return requested_device_id
+    device = devices.find_by_key(x_device_key) if x_device_key else None
+    if device is not None:
+        if requested_device_id is not None and requested_device_id != device.device_id:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"message": "device key is scoped to another device", "type": "permission_error"}},
+            )
+        return device.device_id
     raise HTTPException(status_code=401, detail={"error": {"message": "invalid API key", "type": "authentication_error"}})
 
 
@@ -286,17 +308,20 @@ async def chat_completions(
 async def history_list(
     limit: int = 100,
     offset: int = 0,
+    device_id: str | None = None,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
     x_device_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    account = _require_history_access(authorization, x_api_key, x_device_key)
+    history_device_id = _require_history_access(
+        authorization, x_api_key, x_device_key, device_id
+    )
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
     items = manager.history_list(
         limit=limit,
         offset=offset,
-        account_id=account.id if account is not None else None,
+        device_id=history_device_id,
     )
     return {"object": "list", "data": items}
 
@@ -304,12 +329,15 @@ async def history_list(
 @app.get("/v1/history/{entry_id}")
 async def history_get(
     entry_id: str,
+    device_id: str | None = None,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
     x_device_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    account = _require_history_access(authorization, x_api_key, x_device_key)
-    entry = manager.history_get(entry_id, account_id=account.id if account is not None else None)
+    history_device_id = _require_history_access(
+        authorization, x_api_key, x_device_key, device_id
+    )
+    entry = manager.history_get(entry_id, device_id=history_device_id)
     if entry is None:
         raise HTTPException(status_code=404, detail={"error": {"message": "history entry not found", "type": "not_found"}})
     return entry
@@ -318,14 +346,17 @@ async def history_get(
 @app.delete("/v1/history/{entry_id}")
 async def history_delete(
     entry_id: str,
+    device_id: str | None = None,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
     x_device_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    account = _require_history_access(authorization, x_api_key, x_device_key)
+    history_device_id = _require_history_access(
+        authorization, x_api_key, x_device_key, device_id
+    )
     deleted = await manager.history_delete(
         entry_id,
-        account_id=account.id if account is not None else None,
+        device_id=history_device_id,
     )
     if not deleted:
         raise HTTPException(status_code=404, detail={"error": {"message": "history entry not found", "type": "not_found"}})
@@ -334,13 +365,16 @@ async def history_delete(
 
 @app.delete("/v1/history")
 async def history_clear(
+    device_id: str | None = None,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
     x_device_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    account = _require_history_access(authorization, x_api_key, x_device_key)
+    history_device_id = _require_history_access(
+        authorization, x_api_key, x_device_key, device_id
+    )
     removed = await manager.history_clear(
-        account_id=account.id if account is not None else None
+        device_id=history_device_id
     )
     return {"deleted": True, "removed": removed}
 
@@ -646,12 +680,16 @@ async def device_socket(websocket: WebSocket, device_id: str) -> None:
                 offset = int(message.get("offset", 0))
                 await websocket.send_json({
                     "type": "history_list",
-                    "data": manager.history_list(limit=max(1, min(limit, 500)), offset=max(0, offset)),
+                    "data": manager.history_list(
+                        limit=max(1, min(limit, 500)),
+                        offset=max(0, offset),
+                        device_id=device_id,
+                    ),
                 })
             elif message_type == "history_delete" and isinstance(message.get("id"), str):
-                await manager.history_delete(message["id"])
+                await manager.history_delete(message["id"], device_id=device_id)
             elif message_type == "history_clear":
-                await manager.history_clear()
+                await manager.history_clear(device_id=device_id)
     except WebSocketDisconnect:
         pass
     finally:

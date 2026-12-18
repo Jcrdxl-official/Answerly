@@ -13,16 +13,16 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 
 ## 聊天记录
 
-服务端会把每次完成的模型请求写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改，最多保留 `RELAY_HISTORY_LIMIT` 条，默认 500）。
+服务端会把每次完成的模型请求写入 SQLite（默认 `data/history.db`，可用 `RELAY_HISTORY_DB` 修改；`RELAY_HISTORY_LIMIT` 默认 500，按 `device_id` 分别限制条数）。
 
-同一个账号下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。因此历史列表里一个对话只出现一次。用 API Key 访问时，记录按账号隔离；设备密钥访问历史接口时可查看所有账号的记录。
+同一个 `device_id` 下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。不同 API 账号只要获准使用同一个设备 ID，就会共享该设备的历史；不同设备 ID 之间相互隔离。API Key 必须显式选择一个已分配给该账号的 `device_id`；设备密钥的历史范围由该密钥认证出的设备 ID 决定。
 
-- `GET /v1/history?limit=100&offset=0`：列出记录（API Key 或设备密钥均可）
-- `GET /v1/history/{id}`：查看单条
-- `DELETE /v1/history/{id}`：删除单条，并广播 `history_deleted` 给所有在线设备
-- `DELETE /v1/history`：清空全部，并广播 `history_cleared`
+- `GET /v1/history?device_id=android-1&limit=100&offset=0`：列出记录（API Key 必须提供获授权的 `device_id`；设备密钥可省略）
+- `GET /v1/history/{id}`：查看单条（API Key 同样提供 `device_id`）
+- `DELETE /v1/history/{id}`：删除该设备的一条记录
+- `DELETE /v1/history?device_id=android-1`：清空指定设备的记录；设备密钥可省略 `device_id`
 
-Android 客户端首页的“聊天”页会平铺展示全部历史记录，点击卡片进入只读聊天页；卡片上的删除按钮会同步删除服务端记录，顶部“清空”按钮会清空全部。
+Android 客户端的“聊天”页使用设备密钥访问，服务端从密钥推导设备 ID；点击卡片进入只读聊天页，删除和清空操作只影响该设备的记录。已有记录若含 `device_id`，无需复制或改写即可按该 ID 访问；`device_id` 为空的旧记录保持未归属，不会被自动猜测分配。
 
 ## API 账号管理
 
@@ -130,7 +130,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `RELAY_DEVICE_KEYS` | 空 | 可选的旧版设备密钥引导导入，格式 `id:key`，逗号分隔；同 ID 的数据库凭据优先 |
 | `RELAY_TASK_TIMEOUT_SECONDS` | `120` | 单个任务等待人工回答的超时秒数 |
 | `RELAY_HISTORY_DB` | `data/history.db` | SQLite 历史库路径 |
-| `RELAY_HISTORY_LIMIT` | `500` | 历史记录最大保留条数 |
+| `RELAY_HISTORY_LIMIT` | `500` | 每个 `device_id` 的历史记录最大保留条数 |
 | `RELAY_ADMIN_USERNAME` | `admin` | 管理页面登录用户名 |
 | `RELAY_ADMIN_PASSWORD` | `dev-admin-password` | 管理页面登录密码；生产环境必须设置强密码 |
 | `RELAY_ADMIN_SESSION_SECONDS` | `86400` | 管理员登录会话有效秒数 |

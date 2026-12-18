@@ -14,6 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 from app import main
 from app.accounts import AccountStore
 from app.devices import DeviceStore
+from app.history import HistoryStore
 from app.tasks import TaskManager
 
 
@@ -383,3 +384,186 @@ async def test_offline_auto_reply_returns_without_device() -> None:
         1,
     )
     assert result["content"] == "服务暂时离线，请稍后再试"
+
+
+def test_history_endpoints_scope_api_keys_to_authorized_device_ids(
+    client: TestClient,
+) -> None:
+    history = main.history
+    history.clear(device_id="test-device")
+    history.clear(device_id="other-device")
+    accounts = main.accounts
+    account_a = accounts.find_by_key("test-api-key")
+    account_b, _ = accounts.create(
+        name="shared-device-account",
+        device_ids=["test-device"],
+        api_key="other-api-key",
+    )
+    account_c, _ = accounts.create(
+        name="other-device-account",
+        device_ids=["other-device"],
+        api_key="third-api-key",
+    )
+    account_a_headers = headers()
+    account_b_headers = {"Authorization": "Bearer other-api-key"}
+    account_c_headers = {"Authorization": "Bearer third-api-key"}
+    device_key_headers = device_headers()
+
+    shared_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "shared device entry"}],
+        response_content="shared",
+        device_id="test-device",
+        account_id=account_a.id,
+    )
+    old_unowned_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "legacy unowned entry"}],
+        response_content="legacy",
+        device_id="test-device",
+    )
+    other_device_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "other device entry"}],
+        response_content="other",
+        device_id="other-device",
+        account_id=account_c.id,
+    )
+    unassigned_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "no device id"}],
+        response_content="unassigned",
+        account_id=account_a.id,
+    )
+
+    account_a_listing = client.get(
+        "/v1/history?device_id=test-device", headers=account_a_headers
+    ).json()["data"]
+    account_b_listing = client.get(
+        "/v1/history?device_id=test-device", headers=account_b_headers
+    ).json()["data"]
+    assert {item["id"] for item in account_a_listing} == {
+        shared_entry["id"],
+        old_unowned_entry["id"],
+    }
+    assert {item["id"] for item in account_b_listing} == {
+        shared_entry["id"],
+        old_unowned_entry["id"],
+    }
+    assert client.get(
+        "/v1/history?device_id=test-device", headers=account_c_headers
+    ).status_code == 403
+    assert client.get(
+        "/v1/history?device_id=other-device", headers=account_a_headers
+    ).status_code == 403
+    assert client.get("/v1/history", headers=account_a_headers).status_code == 400
+    assert {
+        item["id"]
+        for item in client.get(
+            "/v1/history?device_id=other-device", headers=account_c_headers
+        ).json()["data"]
+    } == {other_device_entry["id"]}
+
+    paged = client.get(
+        "/v1/history?device_id=test-device&limit=1&offset=1",
+        headers=account_a_headers,
+    ).json()["data"]
+    assert len(paged) == 1
+    assert paged[0]["id"] == account_a_listing[1]["id"]
+
+    assert client.get(
+        f"/v1/history/{shared_entry['id']}?device_id=test-device",
+        headers=account_b_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/v1/history/{other_device_entry['id']}?device_id=test-device",
+        headers=account_a_headers,
+    ).status_code == 404
+    assert client.delete(
+        f"/v1/history/{other_device_entry['id']}?device_id=test-device",
+        headers=account_a_headers,
+    ).status_code == 404
+    assert client.get(
+        f"/v1/history/{shared_entry['id']}",
+        headers=device_key_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/v1/history/{other_device_entry['id']}",
+        headers=device_key_headers,
+    ).status_code == 404
+    assert client.get(
+        "/v1/history?device_id=other-device",
+        headers=device_key_headers,
+    ).status_code == 403
+
+    deleted_shared = client.delete(
+        f"/v1/history/{shared_entry['id']}?device_id=test-device",
+        headers=account_b_headers,
+    )
+    assert deleted_shared.status_code == 200
+    assert client.get(
+        f"/v1/history/{shared_entry['id']}?device_id=test-device",
+        headers=account_a_headers,
+    ).status_code == 404
+    cleared = client.delete(
+        "/v1/history?device_id=test-device",
+        headers=account_a_headers,
+    )
+    assert cleared.json()["removed"] == 1
+    assert client.get(
+        "/v1/history?device_id=test-device",
+        headers=account_b_headers,
+    ).json()["data"] == []
+    assert history.get(
+        other_device_entry["id"], device_id="other-device"
+    ) is not None
+    assert history.get(unassigned_entry["id"], device_id="test-device") is None
+
+    device_clear = client.delete("/v1/history", headers=device_key_headers)
+    assert device_clear.json()["removed"] == 0
+    other_device_headers = {"X-Device-Key": "other-device-key"}
+    other_listing = client.get("/v1/history", headers=other_device_headers).json()["data"]
+    assert [item["id"] for item in other_listing] == [other_device_entry["id"]]
+    device_clear_other = client.delete(
+        "/v1/history", headers=other_device_headers
+    )
+    assert device_clear_other.json()["removed"] == 1
+    assert history.get(other_device_entry["id"], device_id="other-device") is None
+
+
+@pytest.mark.asyncio
+async def test_history_change_notifications_are_scoped_to_device(tmp_path) -> None:
+    history = HistoryStore(str(tmp_path / "history.db"), limit=10)
+    first_entry = history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "first"}],
+        response_content="first",
+        device_id="test-device",
+    )
+    history.add(
+        model="answerly",
+        request_messages=[{"role": "user", "content": "second"}],
+        response_content="second",
+        device_id="other-device",
+    )
+
+    class FakeWebSocket:
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+
+        async def send_json(self, message: dict) -> None:
+            self.messages.append(message)
+
+    manager = TaskManager(history)
+    first = FakeWebSocket()
+    second = FakeWebSocket()
+    await manager.connect("test-device", first)
+    await manager.connect("other-device", second)
+    first.messages.clear()
+    second.messages.clear()
+
+    assert await manager.history_delete(
+        first_entry["id"], device_id="test-device"
+    )
+    assert first.messages == [{"type": "history_deleted", "id": first_entry["id"]}]
+    assert second.messages == []
