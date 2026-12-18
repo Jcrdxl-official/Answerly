@@ -3,6 +3,21 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val signingStoreFile = providers.environmentVariable("ANSWERLY_SIGNING_KEYSTORE_FILE").orNull
+val signingStorePassword = providers.environmentVariable("ANSWERLY_SIGNING_KEYSTORE_PASSWORD").orNull
+val signingKeyAlias = providers.environmentVariable("ANSWERLY_SIGNING_KEY_ALIAS").orNull
+val signingKeyPassword = providers.environmentVariable("ANSWERLY_SIGNING_KEY_PASSWORD").orNull
+val signingInputs = listOf(
+    signingStoreFile,
+    signingStorePassword,
+    signingKeyAlias,
+    signingKeyPassword
+)
+val releaseSigningConfigured = signingInputs.all { !it.isNullOrBlank() }
+check(releaseSigningConfigured || signingInputs.all { it.isNullOrBlank() }) {
+    "Set all ANSWERLY_SIGNING_* variables to sign the release APK."
+}
+
 android {
     namespace = "com.answerly.app"
     compileSdk = 35
@@ -11,8 +26,25 @@ android {
         applicationId = "com.answerly.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
+    }
+
+    if (releaseSigningConfigured) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(requireNotNull(signingStoreFile))
+                storePassword = requireNotNull(signingStorePassword)
+                keyAlias = requireNotNull(signingKeyAlias)
+                keyPassword = requireNotNull(signingKeyPassword)
+                storeType = "PKCS12"
+            }
+        }
+        buildTypes {
+            getByName("release") {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
     }
 
     compileOptions {

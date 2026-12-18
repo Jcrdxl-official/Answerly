@@ -26,3 +26,9 @@ android/.idea/
 
 # Build artifacts
 dist/
+
+# Android signing material
+*.jks
+*.keystore
+*.p12
+*.pfx

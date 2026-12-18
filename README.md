@@ -171,9 +171,11 @@ python -m pytest
 
 最新 APK 见 [Releases](https://github.com/Jcrdxl-official/Answerly/releases/latest)：
 
-- `Answerly-debug.apk`：debug 签名，可直接侧载安装（需允许「未知来源」）。
+- Release APK 使用长期签名，可直接侧载安装（需允许「未知来源」）。
 
-GitHub Actions 的 `Android APK` workflow 会在推送或向 `master` 提交 PR 时构建 debug APK；也可手动运行。构建产物以 `answerly-debug-apk` artifact 提供下载。推送 `v*` 格式的 tag 会自动创建 GitHub Release 并附上 `Answerly-debug.apk`。
+GitHub Actions 的 `Android APK` workflow 会在推送或向 `master` 提交 PR 时构建 debug APK；对 master 推送和手动运行还会构建长期签名的 release APK，分别以 `answerly-debug-apk` 和 `answerly-signed-release-apk` artifact 提供下载。签名 keystore 通过 `ANSWERLY_SIGNING_KEYSTORE_BASE64` 与 `ANSWERLY_SIGNING_KEYSTORE_PASSWORD` Actions Secrets 提供，不得提交到仓库。推送 `v*` 格式的 tag 会自动创建 GitHub Release 并附上长期签名 APK。
+
+首次安装长期签名版前，需要先卸载此前使用临时 debug 签名的 APK；卸载会清除本机保存的连接设置。
 
 ## License
 
