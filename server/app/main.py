@@ -23,7 +23,7 @@ accounts = AccountStore(settings.history_db_path)
 accounts.migrate_legacy_device_assignments()
 accounts.ensure_legacy_accounts(settings.api_keys)
 manager = TaskManager(history)
-app = FastAPI(title="Answerly API", version="0.1.0")
+app = FastAPI(title="Answerly API", version="0.1.4")
 _admin_sessions: dict[str, float] = {}
 
 

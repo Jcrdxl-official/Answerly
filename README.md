@@ -169,11 +169,13 @@ python -m pytest
 
 ## 下载
 
-最新 APK 见 [Releases](https://github.com/Jcrdxl-official/Answerly/releases/latest)：
+最新客户端与服务端见 [Releases](https://github.com/Jcrdxl-official/Answerly/releases/latest)：
 
-- Release APK 使用长期签名，可直接侧载安装（需允许「未知来源」）。
+- `Answerly-vX.Y.Z.apk`：长期签名的 Android Release APK，可直接侧载安装（需允许「未知来源」）。
+- `Answerly-server-vX.Y.Z.tar.gz`：服务端源码包，包含 `server/`、`docker-compose.yml`、文档与许可证。
+- `SHA256SUMS`：发布文件校验和。
 
-GitHub Actions 的 `Android APK` workflow 会在推送或向 `master` 提交 PR 时构建 debug APK；对 master 推送和手动运行还会构建长期签名的 release APK，分别以 `answerly-debug-apk` 和 `answerly-signed-release-apk` artifact 提供下载。签名 keystore 通过 `ANSWERLY_SIGNING_KEYSTORE_BASE64` 与 `ANSWERLY_SIGNING_KEYSTORE_PASSWORD` Actions Secrets 提供，不得提交到仓库。推送 `v*` 格式的 tag 会自动创建 GitHub Release 并附上长期签名 APK。
+GitHub Actions 的 `Answerly Release` workflow 会在推送或向 `master` 提交 PR 时运行服务端测试并构建 debug APK；对 master 推送和手动运行还会构建长期签名的 release APK，分别以 `answerly-debug-apk` 和 `answerly-signed-release-apk` artifact 提供下载。签名 keystore 通过 `ANSWERLY_SIGNING_KEYSTORE_BASE64` 与 `ANSWERLY_SIGNING_KEYSTORE_PASSWORD` Actions Secrets 提供，不得提交到仓库。推送 `v*` 格式的 tag 会运行服务端测试并自动创建 GitHub Release，附上长期签名 APK、服务端源码包和校验和。
 
 首次安装长期签名版前，需要先卸载此前使用临时 debug 签名的 APK；卸载会清除本机保存的连接设置。
 
