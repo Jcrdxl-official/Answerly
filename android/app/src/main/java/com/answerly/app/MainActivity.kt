@@ -259,7 +259,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPreferences() {
         findViewById<EditText>(R.id.urlInput).setText(
-            preferences.getString("url", "ws://114.55.117.16:8000/ws/device")
+            preferences.getString("url", "")
         )
         findViewById<EditText>(R.id.deviceIdInput).setText(
             preferences.getString("device_id", "android-1")

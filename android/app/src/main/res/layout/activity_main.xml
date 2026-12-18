@@ -173,8 +173,7 @@
                                 android:id="@+id/urlInput"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:inputType="textUri"
-                                android:text="ws://114.55.117.16:8000/ws/device" />
+                                android:inputType="textUri" />
                         </com.google.android.material.textfield.TextInputLayout>
 
                         <com.google.android.material.textfield.TextInputLayout
