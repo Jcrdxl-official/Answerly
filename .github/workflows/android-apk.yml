@@ -1,0 +1,178 @@
+name: Answerly Release
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: answerly-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install server dependencies
+        run: python -m pip install -r server/requirements-dev.txt
+
+      - name: Run server tests
+        working-directory: server
+        run: python -m pytest -q
+
+      - name: Package server
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix=Answerly-server/ \
+            -o "dist/Answerly-server-$GITHUB_REF_NAME.tar.gz" \
+            HEAD server docker-compose.yml README.md docs LICENSE
+
+      - name: Upload server package
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: answerly-server-package
+          path: dist/Answerly-server-*.tar.gz
+          if-no-files-found: error
+
+  signed-release-apk:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Prepare signing keystore
+        env:
+          ANSWERLY_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANSWERLY_SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANSWERLY_SIGNING_KEYSTORE_BASE64"
+          printf '%s' "$ANSWERLY_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/answerly-release.p12"
+          test -s "$RUNNER_TEMP/answerly-release.p12"
+          chmod 600 "$RUNNER_TEMP/answerly-release.p12"
+
+      - name: Build signed release APK
+        working-directory: android
+        env:
+          ANSWERLY_SIGNING_KEYSTORE_FILE: ${{ runner.temp }}/answerly-release.p12
+          ANSWERLY_SIGNING_KEYSTORE_PASSWORD: ${{ secrets.ANSWERLY_SIGNING_KEYSTORE_PASSWORD }}
+          ANSWERLY_SIGNING_KEY_ALIAS: answerly-release
+          ANSWERLY_SIGNING_KEY_PASSWORD: ${{ secrets.ANSWERLY_SIGNING_KEYSTORE_PASSWORD }}
+        run: gradle --no-daemon assembleRelease
+
+      - name: Verify APK signature
+        run: "$ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk"
+
+      - name: Upload signed release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: answerly-signed-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, signed-release-apk, server]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed APK
+        uses: actions/download-artifact@v4
+        with:
+          name: answerly-signed-release-apk
+          path: dist
+
+      - name: Download server package
+        uses: actions/download-artifact@v4
+        with:
+          name: answerly-server-package
+          path: dist
+
+      - name: Name release asset
+        run: mv dist/app-release.apk "dist/Answerly-$GITHUB_REF_NAME.apk"
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum "Answerly-$GITHUB_REF_NAME.apk" "Answerly-server-$GITHUB_REF_NAME.tar.gz" > SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/Answerly-$GITHUB_REF_NAME.apk" \
+            "dist/Answerly-server-$GITHUB_REF_NAME.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "Answerly $GITHUB_REF_NAME" \
+            --notes "Android 客户端（长期签名 APK）与服务端源码包联合发布，文件校验和见 SHA256SUMS。"
