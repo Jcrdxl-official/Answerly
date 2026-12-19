@@ -1,6 +1,4 @@
 import asyncio
-import base64
-import binascii
 import time
 import uuid
 from dataclasses import dataclass
@@ -8,6 +6,13 @@ from typing import Any
 
 from fastapi import WebSocket
 
+from .content import (
+    ContentValidationError,
+    build_task_preview,
+    count_message_images,
+    sanitize_history_entry,
+    validate_result_content,
+)
 from .history import HistoryStore
 
 
@@ -25,6 +30,11 @@ class AllDevicesDisconnected(TaskError):
 
 class TaskTimedOut(TaskError):
     status_code = 504
+
+
+class InvalidResultError(TaskError):
+    status_code = 502
+    error_type = "invalid_result"
 
 
 @dataclass
@@ -45,6 +55,7 @@ class QueuedTask:
 class TaskManager:
     def __init__(self, history: HistoryStore | None = None) -> None:
         self._devices: dict[str, WebSocket | Any] = {}
+        self._protocols: dict[int, int] = {}
         self._tasks: dict[str, QueuedTask] = {}
         self._auto_replies: dict[str, str] = {}
         self._lock = asyncio.Lock()
@@ -69,21 +80,45 @@ class TaskManager:
             "created": int(time.time()),
         }
 
-    async def connect(self, device_id: str, websocket: WebSocket | Any) -> None:
+    async def connect(
+        self,
+        device_id: str,
+        websocket: WebSocket | Any,
+        protocol_version: int = 1,
+    ) -> None:
         async with self._lock:
             old = self._devices.get(device_id)
             if old is not None and old is not websocket:
+                self._protocols.pop(id(old), None)
                 try:
                     await old.close(code=4009, reason="replaced by a new connection")
                 except Exception:
                     pass
+            self._protocols[id(websocket)] = max(1, int(protocol_version))
             self._devices[device_id] = websocket
             await self._send_available_locked(device_id, websocket)
+
+    def protocol_version(self, websocket: WebSocket | Any) -> int:
+        return self._protocols.get(id(websocket), 1)
+
+    def claimed_task_payload(
+        self, device_id: str, websocket: WebSocket | Any, task_id: str
+    ) -> dict[str, Any] | None:
+        task = self._tasks.get(task_id)
+        if (
+            task is None
+            or task.status != "claimed"
+            or task.device_id != device_id
+            or task.websocket is not websocket
+        ):
+            return None
+        return self._task_payload(task)
 
     async def disconnect(self, device_id: str, websocket: WebSocket | Any) -> None:
         async with self._lock:
             if self._devices.get(device_id) is websocket:
                 del self._devices[device_id]
+            self._protocols.pop(id(websocket), None)
             for task in self._tasks.values():
                 if task.websocket is websocket and task.status == "claimed":
                     task.status = "waiting"
@@ -95,6 +130,7 @@ class TaskManager:
             websocket = self._devices.pop(device_id, None)
             if websocket is None:
                 return
+            self._protocols.pop(id(websocket), None)
             for task in self._tasks.values():
                 if task.websocket is websocket and task.status == "claimed":
                     task.status = "waiting"
@@ -212,7 +248,10 @@ class TaskManager:
                 or task.future.done()
             ):
                 return False
-            _validate_result_content(result.get("content"))
+            try:
+                validate_result_content(result.get("content"))
+            except ContentValidationError as exc:
+                raise InvalidResultError(str(exc)) from exc
             task.future.set_result(result)
             self._record_history(
                 entry_id=task_id,
@@ -228,7 +267,14 @@ class TaskManager:
             self._tasks.pop(task_id, None)
             return True
 
-    async def reject(self, device_id: str, websocket: WebSocket | Any, task_id: str, message: str) -> bool:
+    async def reject(
+        self,
+        device_id: str,
+        websocket: WebSocket | Any,
+        task_id: str,
+        message: str,
+        error: TaskError | None = None,
+    ) -> bool:
         async with self._lock:
             task = self._tasks.get(task_id)
             if (
@@ -239,7 +285,7 @@ class TaskManager:
                 or task.future.done()
             ):
                 return False
-            task.future.set_exception(TaskError(message))
+            task.future.set_exception(error or TaskError(message))
             self._tasks.pop(task_id, None)
             return True
 
@@ -249,10 +295,14 @@ class TaskManager:
         offset: int = 0,
         *,
         device_id: str,
+        summary: bool = False,
     ) -> list[dict[str, Any]]:
         if self._history is None:
             return []
-        return self._history.list(limit=limit, offset=offset, device_id=device_id)
+        items = self._history.list(limit=limit, offset=offset, device_id=device_id)
+        if summary:
+            return [sanitize_history_entry(item) for item in items]
+        return items
 
     def history_get(self, entry_id: str, *, device_id: str) -> dict[str, Any] | None:
         if self._history is None:
@@ -288,59 +338,43 @@ class TaskManager:
         for device_id, websocket in list(self._devices.items()):
             await self._send_available_locked(device_id, websocket)
 
+    @staticmethod
+    def _task_payload(task: QueuedTask) -> dict[str, Any]:
+        return {
+            "task_id": task.task_id,
+            "account_name": task.account_name,
+            "account_id": task.account_id,
+            "model": task.model,
+            "messages": task.messages,
+            "created": task.created,
+        }
+
     async def _send_available_locked(
         self, device_id: str, websocket: WebSocket | Any
     ) -> None:
-        tasks = [
-            {
-                "task_id": task.task_id,
-                "account_name": task.account_name,
-                "account_id": task.account_id,
-                "model": task.model,
-                "messages": task.messages,
-                "created": task.created,
-            }
+        protocol = self.protocol_version(websocket)
+        waiting = [
+            task
             for task in self._tasks.values()
             if task.status == "waiting"
             and task.target_device_id in (None, device_id)
         ]
+        if protocol >= 2:
+            tasks: list[dict[str, Any]] = []
+            for task in waiting:
+                tasks.append({
+                    "task_id": task.task_id,
+                    "account_name": task.account_name,
+                    "account_id": task.account_id,
+                    "model": task.model,
+                    "created": task.created,
+                    "preview": build_task_preview(task.messages),
+                    "message_count": len(task.messages),
+                    "image_count": count_message_images(task.messages),
+                })
+        else:
+            tasks = [self._task_payload(task) for task in waiting]
         try:
             await websocket.send_json({"type": "task_available", "tasks": tasks})
         except Exception:
             pass
-
-
-def _validate_result_content(content: Any) -> None:
-    if isinstance(content, str):
-        return
-    if not isinstance(content, list) or not content:
-        raise TaskError("task result content must be text or a non-empty content array")
-    image_count = 0
-    total_bytes = 0
-    allowed_mime_types = {"image/jpeg", "image/png", "image/webp"}
-    for item in content:
-        if not isinstance(item, dict):
-            raise TaskError("task result content items must be objects")
-        item_type = item.get("type")
-        if item_type == "text":
-            if not isinstance(item.get("text"), str):
-                raise TaskError("text content must contain a string text field")
-        elif item_type == "image":
-            image_count += 1
-            mime_type = item.get("mime_type")
-            data = item.get("data")
-            if mime_type not in allowed_mime_types or not isinstance(data, str):
-                raise TaskError("image content requires a supported mime_type and base64 data")
-            try:
-                decoded = base64.b64decode(data, validate=True)
-            except (ValueError, binascii.Error) as exc:
-                raise TaskError("image content contains invalid base64") from exc
-            if len(decoded) > 10 * 1024 * 1024:
-                raise TaskError("each image must be 10 MB or smaller")
-            total_bytes += len(decoded)
-        else:
-            raise TaskError("content item type must be text or image")
-    if image_count > 5:
-        raise TaskError("a task result may contain at most 5 images")
-    if total_bytes > 20 * 1024 * 1024:
-        raise TaskError("total image content must be 20 MB or smaller")

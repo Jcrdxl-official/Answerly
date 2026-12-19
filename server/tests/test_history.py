@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 
@@ -289,3 +290,59 @@ def test_history_clear_endpoint(client: TestClient) -> None:
     assert client.get(
         "/v1/history?device_id=test-device", headers=headers()
     ).json()["data"] == []
+
+
+def test_history_summary_endpoint_strips_image_payload_but_detail_is_full(
+    client: TestClient,
+) -> None:
+    history.clear(device_id="test-device")
+    account = accounts.find_by_key("test-api-key")
+    image = "c2VjcmV0LWltYWdlLWJ5dGVz"
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "这是什么"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+            {"type": "image", "mime_type": "image/jpeg", "data": image},
+        ],
+    }]
+    response_content = [
+        {"type": "text", "text": "回答"},
+        {"type": "image", "mime_type": "image/webp", "data": image},
+    ]
+    entry = history.add(
+        model="answerly",
+        request_messages=messages,
+        response_content=response_content,
+        device_id="test-device",
+        account_id=account.id,
+    )
+
+    for flag in ("1", "true"):
+        listing = client.get(
+            f"/v1/history?device_id=test-device&summary={flag}", headers=headers()
+        ).json()
+        item = listing["data"][0]
+        assert item["id"] == entry["id"]
+        serialized = json.dumps(item, ensure_ascii=False)
+        assert image not in serialized
+        assert "base64," in serialized or "[图片]" in serialized
+        assert item["summary"] is True
+        user_content = item["messages"][0]["content"]
+        assert user_content[0] == {"type": "text", "text": "这是什么"}
+        assert user_content[1]["type"] == "image_url"
+        assert user_content[1]["omitted"] is True
+        assert user_content[1]["image_url"]["url"] == "data:image/png;base64,"
+        assert user_content[2] == {"type": "image", "omitted": True, "mime_type": "image/jpeg"}
+        assert item["response"][0] == {"type": "text", "text": "回答"}
+        assert item["response"][1] == {"type": "image", "omitted": True, "mime_type": "image/webp"}
+
+    without_summary = client.get(
+        "/v1/history?device_id=test-device", headers=headers()
+    ).json()["data"][0]
+    assert image in json.dumps(without_summary, ensure_ascii=False)
+    detail = client.get(
+        f"/v1/history/{entry['id']}?device_id=test-device", headers=headers()
+    ).json()
+    assert detail["messages"] == messages
+    assert detail["response"] == response_content
