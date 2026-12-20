@@ -38,7 +38,7 @@
     <string name="connection_settings">连接设置</string>
     <string name="server_url">服务器 WebSocket 地址</string>
     <string name="server_url_default">默认 ws://0.0.0.0/ws/device；留空使用默认，只填主机名/IP（如 192.168.1.5 或 192.168.1.5:8000）时自动补全为 ws://主机/ws/device</string>
-    <string name="device_id">ID</string>
+    <string name="device_id">模型名</string>
     <string name="device_key">密钥</string>
     <string name="connect">连接设备</string>
 
