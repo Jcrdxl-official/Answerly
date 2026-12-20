@@ -119,6 +119,7 @@ class ServiceRelay : Service() {
     private var deviceKey: String = ""
     private var autoReplyEnabled: Boolean = false
     private var autoReplyContent: String = ""
+    private var incomingNotice: String? = null
     private var reconnectScheduled = false
     private var stopped = false
 
@@ -250,10 +251,14 @@ class ServiceRelay : Service() {
     }
 
     private fun syncFloatingWindow() {
+        val enabled = Prefs.get(this).getBoolean("floating_window_enabled", false)
+        val appInForeground = AppState.isForeground.value
+        if (!enabled || appInForeground) incomingNotice = null
         floatingWindow.update(
-            enabled = Prefs.get(this).getBoolean("floating_window_enabled", false),
-            appInForeground = AppState.isForeground.value,
-            status = RelayState.status.value
+            enabled = enabled,
+            appInForeground = appInForeground,
+            status = RelayState.status.value,
+            notice = if (enabled && !appInForeground) incomingNotice else null
         )
     }
 
@@ -300,6 +305,13 @@ class ServiceRelay : Service() {
                                     taskSummary(it)
                                 )
                             }
+                        }
+                        if (fresh.isNotEmpty() &&
+                            prefs.getBoolean("floating_window_enabled", false) &&
+                            !AppState.isForeground.value
+                        ) {
+                            incomingNotice = getString(R.string.floating_message_received)
+                            syncFloatingWindow()
                         }
                     }
                     "task_claimed" -> {

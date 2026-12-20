@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.provider.Settings
 import android.util.Log
@@ -26,7 +27,12 @@ internal class FloatingWindowController(private val service: Service) {
     private var statusView: TextView? = null
     private var statusDot: View? = null
 
-    fun update(enabled: Boolean, appInForeground: Boolean, status: RelayState.Status) {
+    fun update(
+        enabled: Boolean,
+        appInForeground: Boolean,
+        status: RelayState.Status,
+        notice: String? = null
+    ) {
         if (!enabled || appInForeground || !Settings.canDrawOverlays(service)) {
             remove()
             return
@@ -34,21 +40,31 @@ internal class FloatingWindowController(private val service: Service) {
 
         if (container == null) addWindow()
         val textView = statusView ?: return
-        textView.setText(
-            when (status) {
-                RelayState.Status.CONNECTED -> R.string.floating_status_connected
-                RelayState.Status.CONNECTING -> R.string.floating_status_connecting
-                RelayState.Status.DISCONNECTED -> R.string.floating_status_disconnected
+        if (notice != null) {
+            textView.text = notice
+            textView.setTypeface(null, Typeface.BOLD)
+            statusDot?.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.rgb(255, 152, 0))
             }
-        )
-        val color = when (status) {
-            RelayState.Status.CONNECTED -> Color.rgb(76, 175, 80)
-            RelayState.Status.CONNECTING -> Color.rgb(255, 193, 7)
-            RelayState.Status.DISCONNECTED -> Color.rgb(244, 67, 54)
-        }
-        statusDot?.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(color)
+        } else {
+            textView.setText(
+                when (status) {
+                    RelayState.Status.CONNECTED -> R.string.floating_status_connected
+                    RelayState.Status.CONNECTING -> R.string.floating_status_connecting
+                    RelayState.Status.DISCONNECTED -> R.string.floating_status_disconnected
+                }
+            )
+            textView.setTypeface(null, Typeface.NORMAL)
+            val color = when (status) {
+                RelayState.Status.CONNECTED -> Color.rgb(76, 175, 80)
+                RelayState.Status.CONNECTING -> Color.rgb(255, 193, 7)
+                RelayState.Status.DISCONNECTED -> Color.rgb(244, 67, 54)
+            }
+            statusDot?.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color)
+            }
         }
         container?.contentDescription = textView.text
     }

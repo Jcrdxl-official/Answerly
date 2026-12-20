@@ -90,6 +90,7 @@
     <string name="floating_status_connected">已连接</string>
     <string name="floating_status_connecting">连接中</string>
     <string name="floating_status_disconnected">已断开</string>
+    <string name="floating_message_received">收到消息</string>
     <string name="floating_permission_denied">未授予悬浮窗权限</string>
     <string name="floating_permission_unavailable">无法打开悬浮窗权限设置</string>
 
