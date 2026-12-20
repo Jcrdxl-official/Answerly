@@ -485,7 +485,7 @@ select[multiple]{min-height:8rem}
 <p class="muted">设备 ID 同时作为 API 模型名。设备密钥只在登记或轮换时显示，请立即复制到对应 APK。</p>
 <div class="grid">
 <input id="newDeviceId" placeholder="模型名">
-<button class="primary" onclick="createDevice()">登记设备并生成密钥</button>
+<button class="primary" onclick="createDevice()">登记模型名并生成密钥</button>
 </div>
 <table><thead><tr><th>模型名</th><th>密钥前缀</th><th>状态</th><th>操作</th></tr></thead><tbody id="deviceRows"></tbody></table>
 <h2>API 账号</h2>
