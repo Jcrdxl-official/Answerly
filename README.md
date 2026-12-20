@@ -17,12 +17,12 @@ Answerly 是一个不接入外部模型的 MVP：OpenAI 兼容 API 接收请求�
 
 同一个 `device_id` 下的同一个对话（以首条 user 消息内容作为 `conversation_key`）的多轮请求会合并成一条记录：后续请求会更新该记录的消息列表与最新回答，而不是新增一行。不同 API 账号只要获准使用同一个设备 ID，就会共享该设备的历史；不同设备 ID 之间相互隔离。API Key 必须显式选择一个已分配给该账号的 `device_id`；设备密钥的历史范围由该密钥认证出的设备 ID 决定。
 
-- `GET /v1/history?device_id=android-1&limit=100&offset=0`：列出记录（API Key 必须提供获授权的 `device_id`；设备密钥可省略）
+- `GET /v1/history?device_id=android-1&limit=100&offset=0`：列出记录（API Key 必须提供获授权的 `device_id`；设备密钥可省略）。追加 `summary=1` 时，服务端会省略图片 base64 等大字段并标注 `"summary": true`，仅返回缩略预览；Android 列表使用该模式，点击后再通过 `GET /v1/history/{id}` 拉取完整详情
 - `GET /v1/history/{id}`：查看单条（API Key 同样需提供 `device_id`；设备密钥可省略）
 - `DELETE /v1/history/{id}`：删除该设备的一条记录（API Key 需提供 `device_id`；设备密钥可省略）
 - `DELETE /v1/history?device_id=android-1`：清空指定设备的记录（API Key 需提供 `device_id`；设备密钥可省略）
 
-Android 客户端的“聊天”页使用设备密钥访问，服务端从密钥推导设备 ID；点击卡片进入只读聊天页，删除和清空操作只影响该设备的记录。已有记录若含 `device_id`，无需复制或改写即可按该 ID 访问；`device_id` 为空的旧记录保持未归属，不会被自动猜测分配。需要归并旧记录时，应先备份数据库再显式迁移；当前生产库已将原 `device_id` 为空的 3 条旧记录归入 `QQ`，原有 `android-1` 的 7 条记录保持不变。
+Android 客户端的“聊天”页使用设备密钥访问，服务端从密钥推导设备 ID；列表使用摘要模式并通过进程内存储传递任务与回答（不再把整段 JSON 放进 Intent，避免大图触发 Binder 事务大小限制崩溃），点击卡片后异步拉取完整详情进入只读聊天页，删除和清空操作只影响该设备的记录。已有记录若含 `device_id`，无需复制或改写即可按该 ID 访问；`device_id` 为空的旧记录保持未归属，不会被自动猜测分配。需要归并旧记录时，应先备份数据库再显式迁移；当前生产库已将原 `device_id` 为空的 3 条旧记录归入 `QQ`，原有 `android-1` 的 7 条记录保持不变。
 
 ## API 账号管理
 
@@ -156,6 +156,13 @@ docker compose up --build
 APK 会将设备 ID 放在 WebSocket 查询参数中，并在 `X-Device-Key` 请求头发送设备密钥。服务端按 ID 与密钥进行配对认证。认证失败时 APK 会停止自动重试；通知权限开启时会提示检查配置。密钥轮换后需将新密钥填入 APK 并重新连接。
 
 服务端 API Key 通过 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>` 发送。请使用管理员创建或轮换后取得的 API Key。每个 API 账号可配置多个已登记设备模型；离线设备仍会出现在模型列表，调用会等待该设备上线或达到超时，不会发送给其他 APK。未分配设备的旧 API 账号需在管理页重新勾选模型。
+
+### 图片问答与模态声明
+
+- `GET /v1/models` 的每个模型都在顶层、`capabilities` 与 `architecture` 中声明 `input_modalities` / `output_modalities` 均为 `["text", "image"]`（`architecture.modality` 为 `text+image->text+image`），让兼容 OpenAI 的客户端识别该模型支持图片输入与图片输出。
+- 聊天请求与人工回答都支持文本或“文本 + 图片”内容数组；图片仅接受 JPEG、PNG、WebP，单条消息最多 5 张、单张不超过 10 MB、解码后总大小不超过 10 MB。超过限制的请求在服务端直接返回 400/413，回答无法通过校验时返回 502 `invalid_task_result`。
+- Android 客户端在选择图片后在单线程后台队列中采样解码并压缩（最长边约 1600px，JPEG 质量自适应下调，单张预算 2 MB、总计 10 MB），预览使用采样缩略图；聊天记录中的图片也在后台异步解码，避免主线程 OOM/卡顿。原文弹窗会省略 base64 数据并截断超长文本。
+- Android 客户端通过 `X-Answerly-Protocol: 2` / `?protocol=2` 协商 WebSocket 协议 v2：`task_available` 仅携带预览与图片计数，领取成功后的 `task_claimed` 才附带完整任务内容；服务端拒绝回答时下发 `task_rejected`，客户端提示原因并恢复待回答任务。
 
 ## 最小验证
 

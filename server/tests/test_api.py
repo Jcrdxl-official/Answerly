@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 from dataclasses import replace
 import os
 
@@ -235,9 +236,62 @@ def test_end_to_end_image_answer(client: TestClient) -> None:
             return await asyncio.gather(request(), answer())
 
         result, _ = asyncio.run(run_both())
-        image = result["choices"][0]["message"]["content"][1]
+        message = result["choices"][0]["message"]
+        image = message["content"][1]
         assert image["type"] == "image_url"
         assert image["image_url"]["url"].startswith("data:image/png;base64,")
+        assert message["images"] == [image]
+
+
+def test_image_only_result_exposes_top_level_images_in_nonstream_and_stream(client: TestClient) -> None:
+    main.history.clear(device_id="test-device")
+    image = base64.b64encode(b"only-image").decode()
+    expected = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}}
+    for stream in (False, True):
+        with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+            async def request() -> object:
+                return await asyncio.to_thread(
+                    lambda: client.post(
+                        "/v1/chat/completions",
+                        headers=headers(),
+                        json={
+                            "model": "test-device",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "只发一张图"}],
+                        },
+                    )
+                )
+
+            async def answer() -> None:
+                available = await asyncio.to_thread(device.receive_json)
+                while not available["tasks"]:
+                    available = await asyncio.to_thread(device.receive_json)
+                task = available["tasks"][0]
+                await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+                await asyncio.to_thread(device.receive_json)
+                await asyncio.to_thread(device.send_json, {
+                    "type": "task_result",
+                    "task_id": task["task_id"],
+                    "content": [{"type": "image", "mime_type": "image/jpeg", "data": image}],
+                })
+
+            async def run_both() -> tuple[object, None]:
+                return await asyncio.gather(request(), answer())
+
+            response, _ = asyncio.run(run_both())
+            if not stream:
+                message = response.json()["choices"][0]["message"]
+                assert message["content"] == [expected]
+                assert message["images"] == [expected]
+            else:
+                deltas = []
+                for line in response.text.splitlines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    deltas.append(json.loads(line[6:])["choices"][0]["delta"])
+                assert [delta for delta in deltas if "images" in delta] == [
+                    {"content": [expected], "images": [expected]}
+                ]
 
 
 def test_task_timeout(client: TestClient) -> None:
@@ -567,3 +621,423 @@ async def test_history_change_notifications_are_scoped_to_device(tmp_path) -> No
     )
     assert first.messages == [{"type": "history_deleted", "id": first_entry["id"]}]
     assert second.messages == []
+
+
+
+def _with_long_task_timeout() -> object:
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        original = main.settings
+        main.settings = replace(original, task_timeout_seconds=10.0)
+        try:
+            yield
+        finally:
+            main.settings = original
+
+    return _ctx()
+
+
+def test_models_declare_image_input_and_output_modalities(client: TestClient) -> None:
+    models = client.get("/v1/models", headers=headers()).json()["data"]
+    model = models[0]
+    expected = ["text", "image"]
+    assert model["capabilities"]["input_modalities"] == expected
+    assert model["capabilities"]["output_modalities"] == expected
+    assert model["input_modalities"] == expected
+    assert model["output_modalities"] == expected
+    assert model["architecture"]["modality"] == "text+image->text+image"
+    assert model["architecture"]["input_modalities"] == expected
+    assert model["architecture"]["output_modalities"] == expected
+
+
+def test_inbound_multimodal_request_accepts_image_and_image_url(client: TestClient) -> None:
+    main.history.clear(device_id="test-device")
+    image = base64.b64encode(b"tiny-image-bytes").decode()
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "帮我看看这两张图"},
+            {"type": "image", "mime_type": "image/png", "data": image},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},
+            {"type": "image_url", "image_url": f"data:image/webp;base64,{image}"},
+        ],
+    }]
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+        async def request() -> dict:
+            return await asyncio.to_thread(
+                lambda: client.post(
+                    "/v1/chat/completions",
+                    headers=headers(),
+                    json={"model": "test-device", "messages": messages},
+                ).json()
+            )
+
+        async def answer() -> dict:
+            available = await asyncio.to_thread(device.receive_json)
+            while not available["tasks"]:
+                available = await asyncio.to_thread(device.receive_json)
+            task = available["tasks"][0]
+            await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+            await asyncio.to_thread(device.receive_json)
+            await asyncio.to_thread(device.send_json, {
+                "type": "task_result",
+                "task_id": task["task_id"],
+                "content": "看到了",
+            })
+            return task
+
+        async def run_both() -> tuple[dict, dict]:
+            return await asyncio.gather(request(), answer())
+
+        result, received_task = asyncio.run(run_both())
+    assert result["choices"][0]["message"]["content"] == "看到了"
+    content = received_task["messages"][0]["content"]
+    assert content[0]["text"] == "帮我看看这两张图"
+    assert content[1]["type"] == "image"
+    assert content[2]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert content[3]["image_url"].startswith("data:image/webp;base64,")
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected_status"),
+    [
+        (
+            [{"role": "user", "content": [
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+            ]}],
+            400,
+        ),
+        (
+            [{"role": "user", "content": "earlier"}, {"role": "user", "content": [
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x").decode()},
+            ]}],
+            400,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode()},
+            ]}],
+            413,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x" * (6 * 1024 * 1024)).decode()},
+                {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"x" * (6 * 1024 * 1024)).decode()},
+            ]}],
+            413,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image", "mime_type": "image/gif", "data": base64.b64encode(b"x").decode()},
+            ]}],
+            400,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image", "mime_type": "image/png", "data": "not@@base64!!"},
+            ]}],
+            400,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:text/plain;base64,eA=="}},
+            ]}],
+            400,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}},
+            ]}],
+            400,
+        ),
+    ],
+)
+def test_inbound_invalid_or_oversized_images_are_rejected_without_broadcast(
+    client: TestClient, messages: list[dict], expected_status: int
+) -> None:
+    main.history.clear(device_id="test-device")
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+        assert device.receive_json() == {"type": "task_available", "tasks": []}
+        response = client.post(
+            "/v1/chat/completions",
+            headers=headers(),
+            json={"model": "test-device", "messages": messages},
+        )
+        assert response.status_code == expected_status
+        detail = response.json()["detail"]
+        assert "error" in detail
+        assert detail["error"]["message"]
+        assert main.manager._tasks == {}
+        assert main.history.list(device_id="test-device") == []
+
+
+def test_protocol_v2_task_available_is_lightweight_and_claim_returns_full_task(
+    client: TestClient,
+) -> None:
+    image = base64.b64encode(b"v2-image-bytes").decode()
+    image_data = f"data:image/png;base64,{image}"
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "请描述这张图片的内容"},
+            {"type": "image_url", "image_url": {"url": image_data}},
+        ],
+    }]
+    headers_v2 = {**device_headers(), "X-Answerly-Protocol": "2"}
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=headers_v2) as device:
+        assert device.receive_json() == {"type": "task_available", "tasks": []}
+
+        async def request() -> dict:
+            return await asyncio.to_thread(
+                lambda: client.post(
+                    "/v1/chat/completions",
+                    headers=headers(),
+                    json={"model": "test-device", "messages": messages},
+                ).json()
+            )
+
+        async def answer() -> None:
+            available = await asyncio.to_thread(device.receive_json)
+            while not available["tasks"]:
+                available = await asyncio.to_thread(device.receive_json)
+            task = available["tasks"][0]
+            assert "messages" not in task
+            assert image not in json.dumps(task)
+            assert task["preview"].startswith("user: 请描述这张图片的内容")
+            assert "[图片]" in task["preview"]
+            assert task["message_count"] == 1
+            assert task["image_count"] == 1
+            await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+            claimed = await asyncio.to_thread(device.receive_json)
+            assert claimed["type"] == "task_claimed"
+            assert claimed["task"]["task_id"] == task["task_id"]
+            assert claimed["task"]["messages"] == messages
+            await asyncio.to_thread(device.send_json, {
+                "type": "task_result",
+                "task_id": task["task_id"],
+                "content": "收到",
+            })
+
+        async def run_both() -> tuple[dict, None]:
+            return await asyncio.gather(request(), answer())
+
+        result, _ = asyncio.run(run_both())
+        assert result["choices"][0]["message"]["content"] == "收到"
+
+
+def test_legacy_protocol_keeps_full_task_available_and_plain_claim(client: TestClient) -> None:
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+        assert device.receive_json() == {"type": "task_available", "tasks": []}
+
+        async def request() -> dict:
+            return await asyncio.to_thread(
+                lambda: client.post(
+                    "/v1/chat/completions",
+                    headers=headers(),
+                    json={"model": "test-device", "messages": [{"role": "user", "content": " legacy "}]},
+                ).json()
+            )
+
+        async def answer() -> None:
+            available = await asyncio.to_thread(device.receive_json)
+            while not available["tasks"]:
+                available = await asyncio.to_thread(device.receive_json)
+            task = available["tasks"][0]
+            assert task["messages"] == [{"role": "user", "content": " legacy "}]
+            assert "preview" not in task
+            await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+            claimed = await asyncio.to_thread(device.receive_json)
+            assert claimed["type"] == "task_claimed"
+            assert "task" not in claimed
+            await asyncio.to_thread(device.send_json, {
+                "type": "task_result",
+                "task_id": task["task_id"],
+                "content": "legacy answer",
+            })
+
+        async def run_both() -> tuple[dict, None]:
+            return await asyncio.gather(request(), answer())
+
+        result, _ = asyncio.run(run_both())
+        assert result["choices"][0]["message"]["content"] == "legacy answer"
+
+
+def test_mixed_text_and_multiple_images_result_preserved_in_nonstream_and_stream(
+    client: TestClient,
+) -> None:
+    main.history.clear(device_id="test-device")
+    image_a = base64.b64encode(b"first-image").decode()
+    image_b = base64.b64encode(b"second-image").decode()
+    mixed_content = [
+        {"type": "text", "text": "说明文字"},
+        {"type": "image", "mime_type": "image/png", "data": image_a},
+        {"type": "image", "mime_type": "image/jpeg", "data": image_b},
+    ]
+    for stream in (False, True):
+        with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+            async def request() -> object:
+                return await asyncio.to_thread(
+                    lambda: client.post(
+                        "/v1/chat/completions",
+                        headers=headers(),
+                        json={
+                            "model": "test-device",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "回复文字加两张图"}],
+                        },
+                    )
+                )
+
+            async def answer() -> None:
+                available = await asyncio.to_thread(device.receive_json)
+                while not available["tasks"]:
+                    available = await asyncio.to_thread(device.receive_json)
+                task = available["tasks"][0]
+                await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+                await asyncio.to_thread(device.receive_json)
+                await asyncio.to_thread(device.send_json, {
+                    "type": "task_result",
+                    "task_id": task["task_id"],
+                    "content": mixed_content,
+                })
+
+            async def run_both() -> tuple[object, None]:
+                return await asyncio.gather(request(), answer())
+
+            response, _ = asyncio.run(run_both())
+            if not stream:
+                message = response.json()["choices"][0]["message"]
+                content = message["content"]
+                images = message["images"]
+                stream_deltas = []
+            else:
+                content = None
+                images = []
+                stream_deltas = []
+                for line in response.text.splitlines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    chunk = json.loads(line[6:])
+                    delta = chunk["choices"][0]["delta"]
+                    if content is None and "content" in delta:
+                        content = delta["content"]
+                    images.extend(delta.get("images", []))
+                    stream_deltas.append(delta)
+                assert content is not None
+            assert content[0] == {"type": "text", "text": "说明文字"}
+            assert content[1]["type"] == "image_url"
+            assert content[1]["image_url"]["url"] == f"data:image/png;base64,{image_a}"
+            assert content[2]["type"] == "image_url"
+            assert content[2]["image_url"]["url"] == f"data:image/jpeg;base64,{image_b}"
+            assert images == content[1:]
+            if stream:
+                assert [delta for delta in stream_deltas if "images" in delta] == [
+                    {"content": content, "images": [content[1]]},
+                    {"content": "\n", "images": [content[2]]},
+                ]
+
+        entries = main.history.list(device_id="test-device")
+        assert len(entries) == 1
+        assert entries[0]["response"] == mixed_content
+
+
+def test_invalid_task_result_is_rejected_and_device_receives_task_rejected(
+    client: TestClient,
+) -> None:
+    main.history.clear(device_id="test-device")
+    with _with_long_task_timeout():
+        _run_invalid_task_result_rejection_test(client)
+
+
+def _run_invalid_task_result_rejection_test(client: TestClient) -> None:
+    oversized_total = [
+        {"type": "text", "text": "超大回复"},
+        {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"a" * (5 * 1024 * 1024)).decode()},
+        {"type": "image", "mime_type": "image/png", "data": base64.b64encode(b"b" * (5 * 1024 * 1024 + 1)).decode()},
+    ]
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+        async def request() -> int:
+            return await asyncio.to_thread(
+                lambda: client.post(
+                    "/v1/chat/completions",
+                    headers=headers(),
+                    json={"model": "test-device", "messages": [{"role": "user", "content": "给结果"}]},
+                ).status_code
+            )
+
+        async def answer() -> dict:
+            available = await asyncio.to_thread(device.receive_json)
+            while not available["tasks"]:
+                available = await asyncio.to_thread(device.receive_json)
+            task = available["tasks"][0]
+            await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+            await asyncio.to_thread(device.receive_json)
+            await asyncio.to_thread(device.send_json, {
+                "type": "task_result",
+                "task_id": task["task_id"],
+                "content": oversized_total,
+            })
+            return await asyncio.to_thread(device.receive_json)
+
+        async def run_both() -> tuple[int, dict]:
+            return await asyncio.gather(request(), answer())
+
+        status_code, rejection = asyncio.run(run_both())
+    assert status_code == 502
+    assert rejection["type"] == "task_rejected"
+    assert rejection["task_id"]
+    assert rejection["reason"] == "invalid_result"
+    assert "10 MB" in rejection["message"]
+    assert main.history.list(device_id="test-device") == []
+
+
+def test_too_many_images_task_result_is_rejected_with_identifiable_error(
+    client: TestClient,
+) -> None:
+    image = base64.b64encode(b"img").decode()
+    content = [{"type": "image", "mime_type": "image/png", "data": image} for _ in range(6)]
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+        async def request() -> dict:
+            return await asyncio.to_thread(
+                lambda: client.post(
+                    "/v1/chat/completions",
+                    headers=headers(),
+                    json={"model": "test-device", "messages": [{"role": "user", "content": "太多图"}]},
+                ).json()
+            )
+
+        async def answer() -> dict:
+            available = await asyncio.to_thread(device.receive_json)
+            while not available["tasks"]:
+                available = await asyncio.to_thread(device.receive_json)
+            task = available["tasks"][0]
+            await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+            await asyncio.to_thread(device.receive_json)
+            await asyncio.to_thread(device.send_json, {
+                "type": "task_result",
+                "task_id": task["task_id"],
+                "content": content,
+            })
+            return await asyncio.to_thread(device.receive_json)
+
+        async def run_both() -> tuple[dict, dict]:
+            return await asyncio.gather(request(), answer())
+
+        result, rejection = asyncio.run(run_both())
+    assert result["detail"]["error"]["type"] == "invalid_result"
+    assert result["detail"]["error"]["code"] == "invalid_task_result"
+    assert rejection["type"] == "task_rejected"
+    assert rejection["reason"] == "invalid_result"
+    assert "5 images" in rejection["message"]

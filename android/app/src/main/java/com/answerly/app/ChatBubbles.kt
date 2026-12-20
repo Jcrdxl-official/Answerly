@@ -2,6 +2,7 @@
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.util.Base64
 import android.view.Gravity
 import android.view.ViewGroup
@@ -15,6 +16,11 @@ import org.json.JSONObject
 object ChatBubbles {
     private const val MAX_IMAGE_HEIGHT_DP = 240
     private const val SIDE_MARGIN_DP = 48
+    private const val MAX_DECODE_EDGE = 1024
+    private const val MAX_BASE64_CHARS = 16 * 1024 * 1024
+    private val imageExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "answerly-image-decode").apply { isDaemon = true }
+    }
 
     fun renderMessages(context: Context, container: LinearLayout, messages: JSONArray?) {
         if (messages == null) return
@@ -91,11 +97,7 @@ object ChatBubbles {
                     when (item.optString("type")) {
                         "text" -> addText(context, parent, item.optString("text"))
                         "image" -> addImage(context, parent, item.optString("data"))
-                        "image_url" -> addImageUrl(
-                            context,
-                            parent,
-                            item.optJSONObject("image_url")?.optString("url", "") ?: ""
-                        )
+                        "image_url" -> addImageUrl(context, parent, imageUrlValue(item))
                     }
                 }
             }
@@ -117,6 +119,15 @@ object ChatBubbles {
         parent.addView(view)
     }
 
+    private fun imageUrlValue(item: JSONObject): String {
+        val urlField = item.opt("image_url")
+        return when (urlField) {
+            is JSONObject -> urlField.optString("url", "")
+            is String -> urlField
+            else -> ""
+        }
+    }
+
     private fun addImageUrl(context: Context, parent: LinearLayout, url: String) {
         val marker = ";base64,"
         val position = url.indexOf(marker)
@@ -128,28 +139,96 @@ object ChatBubbles {
     }
 
     private fun addImage(context: Context, parent: LinearLayout, data: String) {
-        try {
-            val bytes = Base64.decode(data, Base64.DEFAULT)
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            if (bitmap == null) {
-                addText(context, parent, "图片无法解码")
-                return
-            }
-            val view = ImageView(context).apply {
-                setImageBitmap(bitmap)
-                adjustViewBounds = true
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                contentDescription = "图片"
-                maxHeight = dp(context, MAX_IMAGE_HEIGHT_DP)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(context, 6) }
-            }
-            parent.addView(view)
-        } catch (_: IllegalArgumentException) {
-            addText(context, parent, "图片编码无效")
+        if (data.isEmpty()) {
+            addText(context, parent, context.getString(R.string.image_decode_failed))
+            return
         }
+        if (data.length > MAX_BASE64_CHARS) {
+            addText(context, parent, context.getString(R.string.image_too_large))
+            return
+        }
+        val placeholder = TextView(context).apply {
+            text = context.getString(R.string.image_loading)
+            textSize = 13f
+            setTextColor(themeColor(context, com.google.android.material.R.attr.colorOnSurfaceVariant))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(context, 6) }
+        }
+        parent.addView(placeholder)
+        imageExecutor.execute {
+            val result = decodeSampled(data, MAX_DECODE_EDGE, MAX_BASE64_CHARS)
+            (context as? android.app.Activity)?.runOnUiThread {
+                if (parent.indexOfChild(placeholder) < 0) return@runOnUiThread
+                when (result) {
+                    is DecodeResult.Success -> {
+                        placeholder.text = context.getString(R.string.image_loading)
+                        val view = ImageView(context).apply {
+                            setImageBitmap(result.bitmap)
+                            adjustViewBounds = true
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            contentDescription = context.getString(R.string.image)
+                            maxHeight = dp(context, MAX_IMAGE_HEIGHT_DP)
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(context, 6) }
+                        }
+                        val index = parent.indexOfChild(placeholder)
+                        parent.removeView(placeholder)
+                        parent.addView(view, index)
+                    }
+                    is DecodeResult.Invalid -> placeholder.text = context.getString(R.string.image_invalid)
+                    is DecodeResult.Failed -> placeholder.text = context.getString(result.messageRes)
+                }
+            }
+        }
+    }
+
+    sealed interface DecodeResult {
+        data class Success(val bitmap: Bitmap) : DecodeResult
+        data class Failed(val messageRes: Int) : DecodeResult
+        data object Invalid : DecodeResult
+    }
+
+    fun decodeSampled(data: String, maxEdge: Int, maxChars: Int = MAX_BASE64_CHARS): DecodeResult {
+        if (data.isEmpty()) return DecodeResult.Failed(R.string.image_decode_failed)
+        if (data.length > maxChars) return DecodeResult.Failed(R.string.image_too_large)
+        val bytes = try {
+            Base64.decode(data, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            return DecodeResult.Invalid
+        }
+        if (bytes.isEmpty()) return DecodeResult.Failed(R.string.image_decode_failed)
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return DecodeResult.Failed(R.string.image_decode_failed)
+            }
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                ?: return DecodeResult.Failed(R.string.image_decode_failed)
+            DecodeResult.Success(bitmap)
+        } catch (_: OutOfMemoryError) {
+            DecodeResult.Failed(R.string.image_too_large)
+        } catch (_: Exception) {
+            DecodeResult.Failed(R.string.image_decode_failed)
+        }
+    }
+
+    fun sampleSize(width: Int, height: Int, maxEdge: Int): Int {
+        var sample = 1
+        var longest = maxOf(width, height)
+        while (longest / 2 >= maxEdge) {
+            sample *= 2
+            longest /= 2
+        }
+        return sample.coerceAtLeast(1)
     }
 
     fun dp(context: Context, value: Int): Int =

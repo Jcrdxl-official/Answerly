@@ -80,8 +80,15 @@ class MainActivity : AppCompatActivity() {
         }
         val data = result.data ?: return@registerForActivityResult
         val taskId = data.getStringExtra(ChatActivity.EXTRA_TASK_ID) ?: return@registerForActivityResult
-        val content = data.getStringExtra(ChatActivity.EXTRA_CONTENT) ?: return@registerForActivityResult
-        sendTaskResult(taskId, content)
+        val content = ResultStore.get(taskId)
+            ?: data.getStringExtra(ChatActivity.EXTRA_CONTENT)?.also { ResultStore.put(taskId, it) }
+            ?: return@registerForActivityResult
+        if (content.isEmpty()) {
+            selectedTaskId = null
+            renderTasks()
+            return@registerForActivityResult
+        }
+        sendTaskResult(taskId)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -292,18 +299,58 @@ class MainActivity : AppCompatActivity() {
                     RelayState.events.collect { event ->
                         when (event) {
                             is RelayState.Event.TaskClaimed -> {
-                                val task = tasks[event.taskId] ?: return@collect
+                                val taskId = event.taskId
+                                if (taskId.isEmpty()) return@collect
+                                val task = TaskStore.get(taskId) ?: tasks[taskId]
+                                if (task != null && TaskStore.get(taskId) == null) {
+                                    TaskStore.put(task)
+                                }
+                                selectedTaskId = null
                                 status.text = getString(R.string.status_claiming)
                                 chatLauncher.launch(
                                     Intent(this@MainActivity, ChatActivity::class.java)
-                                        .putExtra(ChatActivity.EXTRA_TASK_ID, event.taskId)
-                                        .putExtra(ChatActivity.EXTRA_TASK, task.toString())
+                                        .putExtra(ChatActivity.EXTRA_TASK_ID, taskId)
                                 )
                             }
-                            RelayState.Event.TaskUnavailable -> {
+                            is RelayState.Event.TaskUnavailable -> {
                                 selectedTaskId = null
                                 status.text = getString(R.string.status_task_taken)
                                 renderTasks()
+                            }
+                            is RelayState.Event.TaskRejected -> {
+                                selectedTaskId = null
+                                val text = if (event.message.isBlank()) {
+                                    getString(R.string.task_rejected_default)
+                                } else {
+                                    getString(R.string.task_rejected_toast, event.message)
+                                }
+                                status.text = text
+                                android.widget.Toast.makeText(this@MainActivity, text, android.widget.Toast.LENGTH_LONG).show()
+                                renderTasks()
+                                loadHistory()
+                            }
+                            is RelayState.Event.ResultSent -> {
+                                selectedTaskId = null
+                                status.text = getString(R.string.status_answer_sent)
+                                renderTasks()
+                                loadHistory()
+                            }
+                            is RelayState.Event.SendFailed -> {
+                                selectedTaskId = null
+                                status.text = getString(R.string.send_failed_toast, event.message)
+                                android.widget.Toast.makeText(
+                                    this@MainActivity,
+                                    getString(R.string.send_failed_toast, event.message),
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                                renderTasks()
+                                if (event.taskId.isNotEmpty()) {
+                                    val task = TaskStore.get(event.taskId) ?: tasks[event.taskId]
+                                    if (task != null) {
+                                        tasks[event.taskId] = task
+                                        renderTasks()
+                                    }
+                                }
                             }
                             RelayState.Event.HistoryChanged -> loadHistory()
                         }
@@ -356,13 +403,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun taskSummary(task: JSONObject): String {
-        val messages = task.optJSONArray("messages") ?: return getString(R.string.task_new)
-        if (messages.length() == 0) return getString(R.string.task_new)
-        val last = messages.getJSONObject(messages.length() - 1)
-        val content = last.optString("content", "").replace("\n", " ")
-        return "${last.optString("role", "user")}: ${content.take(100)}"
-    }
+    private fun taskSummary(task: JSONObject): String =
+        TaskContent.taskSummary(task, getString(R.string.task_new))
 
     private fun selectTask(taskId: String) {
         if (selectedTaskId != null) return
@@ -371,14 +413,13 @@ class MainActivity : AppCompatActivity() {
         ServiceRelay.claim(this, taskId)
     }
 
-    private fun sendTaskResult(taskId: String, content: String) {
-        ServiceRelay.sendResult(this, taskId, content)
+    private fun sendTaskResult(taskId: String) {
+        ServiceRelay.sendResult(this, taskId)
         Notifications.cancelTask(this, taskId)
         selectedTaskId = null
         tasks.remove(taskId)
-        status.text = getString(R.string.status_answer_sent)
+        status.text = getString(R.string.status_connecting)
         renderTasks()
-        loadHistory()
     }
 
     private fun httpBase(): String {
@@ -397,7 +438,7 @@ class MainActivity : AppCompatActivity() {
         }
         historyStatus.text = getString(R.string.loading)
         val request = Request.Builder()
-            .url("${httpBase()}/v1/history?limit=200")
+            .url("${httpBase()}/v1/history?limit=100&summary=1")
             .header("X-Device-Key", key)
             .build()
         httpClient.newCall(request).enqueue(object : Callback {
@@ -423,6 +464,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderHistory(items: JSONArray) {
+        val list = mutableListOf<JSONObject>()
+        for (index in 0 until items.length()) {
+            items.optJSONObject(index)?.let { list.add(it) }
+        }
+        HistoryStore.replaceSummaries(list)
         historyContainer.removeAllViews()
         historyStatus.text = if (items.length() == 0) {
             getString(R.string.history_empty)
@@ -491,22 +537,9 @@ class MainActivity : AppCompatActivity() {
     private fun previewText(item: JSONObject): String {
         val messages = item.optJSONArray("messages")
         val last = messages?.optJSONObject((messages.length() - 1).coerceAtLeast(0))
-        val question = contentToText(last?.opt("content"))
-        val answer = contentToText(item.opt("response"))
-        return getString(R.string.history_preview, question.take(80), answer.take(80))
-    }
-
-    private fun contentToText(content: Any?): String = when (content) {
-        null, JSONObject.NULL -> ""
-        is JSONArray -> (0 until content.length()).joinToString(" ") { index ->
-            val part = content.optJSONObject(index) ?: return@joinToString ""
-            when (part.optString("type")) {
-                "text" -> part.optString("text")
-                "image", "image_url" -> getString(R.string.image)
-                else -> ""
-            }
-        }
-        else -> content.toString()
+        val question = TaskContent.contentSummary(last?.opt("content"), 80)
+        val answer = TaskContent.contentSummary(item.opt("response"), 80)
+        return getString(R.string.history_preview, question, answer)
     }
 
     private fun sourceLabel(source: String): String = when (source) {
@@ -519,9 +552,53 @@ class MainActivity : AppCompatActivity() {
         if (millis <= 0) getString(R.string.unknown_time) else timeFormat.format(Date(millis))
 
     private fun openDetail(item: JSONObject) {
+        val id = item.optString("id")
+        if (id.isEmpty()) return
+        val cached = HistoryStore.getDetail(id)
+        if (cached != null) {
+            TaskStore.putKeyed(id, cached)
+            startDetail(cached)
+            return
+        }
+        TaskStore.putKeyed(id, item)
+        historyStatus.text = getString(R.string.history_detail_loading)
+        val request = Request.Builder()
+            .url("${httpBase()}/v1/history/$id")
+            .header("X-Device-Key", deviceKey.text.toString())
+            .build()
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    historyStatus.text = getString(R.string.history_detail_failed, e.message ?: "")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string() ?: ""
+                runOnUiThread {
+                    if (!response.isSuccessful) {
+                        historyStatus.text = getString(R.string.history_detail_failed, "HTTP ${response.code}")
+                        return@runOnUiThread
+                    }
+                    try {
+                        val detail = JSONObject(body)
+                        HistoryStore.putDetail(id, detail)
+                        TaskStore.putKeyed(id, detail)
+                        loadHistory()
+                        startDetail(detail)
+                    } catch (_: Exception) {
+                        historyStatus.text = getString(R.string.history_parse_failed)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun startDetail(detail: JSONObject) {
+        val id = detail.optString("id")
         startActivity(
             Intent(this, ChatActivity::class.java)
-                .putExtra(ChatActivity.EXTRA_TASK, item.toString())
+                .putExtra(ChatActivity.EXTRA_TASK_ID, id)
                 .putExtra(ChatActivity.EXTRA_READ_ONLY, true)
         )
     }
@@ -592,12 +669,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun openPendingTaskIfReady() {
         val taskId = pendingOpenTaskId ?: return
-        val task = tasks[taskId] ?: return
+        val task = tasks[taskId] ?: TaskStore.get(taskId) ?: return
         pendingOpenTaskId = null
+        if (TaskStore.get(taskId) == null) TaskStore.put(task)
         startActivity(
             Intent(this, ChatActivity::class.java)
                 .putExtra(ChatActivity.EXTRA_TASK_ID, taskId)
-                .putExtra(ChatActivity.EXTRA_TASK, task.toString())
         )
     }
 

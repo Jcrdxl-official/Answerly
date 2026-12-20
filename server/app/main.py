@@ -11,9 +11,17 @@ from pydantic import BaseModel, Field
 
 from .accounts import Account, AccountStore
 from .config import Settings
+from .content import ContentValidationError, validate_chat_messages
 from .devices import Device, DeviceStore
 from .history import HistoryStore
-from .tasks import AllDevicesDisconnected, NoDeviceConnected, TaskError, TaskManager, TaskTimedOut
+from .tasks import (
+    AllDevicesDisconnected,
+    InvalidResultError,
+    NoDeviceConnected,
+    TaskError,
+    TaskManager,
+    TaskTimedOut,
+)
 
 settings = Settings.from_env()
 history = HistoryStore(settings.history_db_path, settings.history_limit)
@@ -185,6 +193,23 @@ def _openai_content(content: Any) -> Any:
     return normalized
 
 
+def _openai_images(content: Any) -> list[dict[str, Any]]:
+    # RikkaHub and similar OpenAI-compatible clients read assistant images from a
+    # top-level `images` array instead of `image_url` blocks inside `content`.
+    if not isinstance(content, list):
+        return []
+    images = []
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") != "image":
+            continue
+        mime_type = item.get("mime_type", "image/jpeg")
+        images.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime_type};base64,{item['data']}"},
+        })
+    return images
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
@@ -201,7 +226,14 @@ async def models(authorization: str | None = Header(default=None), x_api_key: st
                 "object": "model",
                 "created": 0,
                 "owned_by": "answerly",
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text", "image"],
                 "capabilities": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text", "image"],
+                },
+                "architecture": {
+                    "modality": "text+image->text+image",
                     "input_modalities": ["text", "image"],
                     "output_modalities": ["text", "image"],
                 },
@@ -240,6 +272,13 @@ async def chat_completions(
             },
         )
     try:
+        validate_chat_messages(request.messages)
+    except ContentValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": {"message": str(exc), "type": exc.error_type}},
+        ) from exc
+    try:
         payload = request.model_dump()
         payload.update({
             "target_device_id": request.model,
@@ -253,8 +292,25 @@ async def chat_completions(
         raise HTTPException(status_code=503, detail={"error": {"message": str(exc), "type": "device_disconnected"}}) from exc
     except TaskTimedOut as exc:
         raise HTTPException(status_code=504, detail={"error": {"message": str(exc), "type": "timeout"}}) from exc
+    except InvalidResultError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_result",
+                    "code": "invalid_task_result",
+                }
+            },
+        ) from exc
     except TaskError as exc:
         raise HTTPException(status_code=502, detail={"error": {"message": str(exc), "type": "device_error"}}) from exc
+
+    content = _openai_content(result["content"])
+    images = _openai_images(result["content"])
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if images:
+        message["images"] = images
 
     response = {
         "id": f"chatcmpl-{result['task_id']}",
@@ -263,7 +319,7 @@ async def chat_completions(
         "model": request.model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": _openai_content(result["content"])},
+            "message": message,
             "finish_reason": result.get("finish_reason", "stop"),
         }],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -273,7 +329,17 @@ async def chat_completions(
 
     chunk_id = response["id"]
     created = response["created"]
-    content = _openai_content(result["content"])
+
+    def delta_chunks():
+        if not images:
+            yield {"content": content}
+            return
+        # RikkaHub 3.4.0 appends consecutive streamed image deltas into one image
+        # unless a non-empty text delta separates them, so emit one image per delta
+        # and separate additional images with a newline.
+        yield {"content": content, "images": [images[0]]}
+        for image in images[1:]:
+            yield {"content": "\n", "images": [image]}
 
     def event_stream():
         role_chunk = {
@@ -283,21 +349,23 @@ async def chat_completions(
             "model": request.model,
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
         }
-        content_chunk = {
-            "id": chunk_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": request.model,
-            "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
-        }
-        final_chunk = {
+        chunks = [role_chunk]
+        for delta in delta_chunks():
+            chunks.append({
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": request.model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            })
+        chunks.append({
             "id": chunk_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": request.model,
             "choices": [{"index": 0, "delta": {}, "finish_reason": response["choices"][0]["finish_reason"]}],
-        }
-        for chunk in (role_chunk, content_chunk, final_chunk):
+        })
+        for chunk in chunks:
             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
 
@@ -309,6 +377,7 @@ async def history_list(
     limit: int = 100,
     offset: int = 0,
     device_id: str | None = None,
+    summary: str | None = None,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
     x_device_key: str | None = Header(default=None),
@@ -318,10 +387,12 @@ async def history_list(
     )
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
+    summary_enabled = str(summary).strip().lower() in {"1", "true", "yes", "on"}
     items = manager.history_list(
         limit=limit,
         offset=offset,
         device_id=history_device_id,
+        summary=summary_enabled,
     )
     return {"object": "list", "data": items}
 
@@ -632,13 +703,40 @@ async def admin_device_delete(device_id: str, request: Request) -> dict[str, Any
     return {"deleted": True, "device_id": device_id}
 
 
+def _protocol_version(websocket: WebSocket) -> int:
+    raw = websocket.headers.get("x-answerly-protocol")
+    if raw is None:
+        raw = websocket.query_params.get("protocol")
+    try:
+        return 2 if int(str(raw).strip()) >= 2 else 1
+    except (TypeError, ValueError):
+        return 1
+
+
+def _rejection_payload(task_id: str, message: str, code: str = "task_rejected") -> dict[str, Any]:
+    return {
+        "type": "task_rejected",
+        "task_id": task_id,
+        "message": message,
+        "reason": code,
+    }
+
+
+async def _safe_send_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
+    try:
+        await websocket.send_json(payload)
+    except Exception:
+        pass
+
+
 @app.websocket("/ws/device")
 async def device_socket(websocket: WebSocket, device_id: str) -> None:
     if not _require_device_key(websocket, device_id):
         await websocket.close(code=4401, reason="invalid device credentials")
         return
     await websocket.accept()
-    await manager.connect(device_id, websocket)
+    protocol = _protocol_version(websocket)
+    await manager.connect(device_id, websocket, protocol)
     try:
         while True:
             message = await websocket.receive_json()
@@ -652,40 +750,92 @@ async def device_socket(websocket: WebSocket, device_id: str) -> None:
                     bool(message.get("enabled", False)),
                     str(message.get("content", "")),
                 )
-                await websocket.send_json({"type": "auto_reply_configured", "enabled": bool(message.get("enabled", False))})
+                await _safe_send_json(
+                    websocket,
+                    {"type": "auto_reply_configured", "enabled": bool(message.get("enabled", False))},
+                )
             elif message_type == "task_claim" and isinstance(task_id, str):
                 result = await manager.claim(device_id, websocket, task_id)
-                await websocket.send_json({"type": "task_claimed" if result == "claimed" else "task_unavailable", "task_id": task_id, "reason": result})
-            elif message_type == "task_result" and isinstance(task_id, str) and isinstance(message.get("content"), str):
-                await manager.resolve(device_id, websocket, task_id, {
+                response: dict[str, Any] = {
+                    "type": "task_claimed" if result == "claimed" else "task_unavailable",
                     "task_id": task_id,
-                    "content": message["content"],
-                    "finish_reason": message.get("finish_reason", "stop"),
-                    "created": message.get("created", 0),
-                })
-            elif message_type == "task_result" and isinstance(task_id, str) and isinstance(message.get("content"), list):
+                    "reason": result,
+                }
+                if result == "claimed" and manager.protocol_version(websocket) >= 2:
+                    claimed_task = manager.claimed_task_payload(device_id, websocket, task_id)
+                    if claimed_task is not None:
+                        response["task"] = claimed_task
+                await _safe_send_json(websocket, response)
+            elif message_type == "task_result" and isinstance(task_id, str):
+                content = message.get("content")
+                if not isinstance(content, (str, list)):
+                    error_message = "task result content must be text or a content array"
+                    rejected = await manager.reject(
+                        device_id,
+                        websocket,
+                        task_id,
+                        error_message,
+                        InvalidResultError(error_message),
+                    )
+                    if rejected:
+                        await _safe_send_json(
+                            websocket,
+                            _rejection_payload(task_id, error_message, "invalid_result"),
+                        )
+                    continue
                 try:
-                    await manager.resolve(device_id, websocket, task_id, {
+                    resolved = await manager.resolve(device_id, websocket, task_id, {
                         "task_id": task_id,
-                        "content": message["content"],
+                        "content": content,
                         "finish_reason": message.get("finish_reason", "stop"),
                         "created": message.get("created", 0),
                     })
+                    if not resolved and manager.protocol_version(websocket) >= 2:
+                        await _safe_send_json(
+                            websocket,
+                            _rejection_payload(
+                                task_id,
+                                "task is not claimed by this device or is no longer active",
+                                "task_unavailable",
+                            ),
+                        )
                 except TaskError as exc:
-                    await manager.reject(device_id, websocket, task_id, str(exc))
+                    rejected = await manager.reject(
+                        device_id,
+                        websocket,
+                        task_id,
+                        str(exc),
+                        InvalidResultError(str(exc)) if isinstance(exc, InvalidResultError) else exc,
+                    )
+                    if rejected:
+                        await _safe_send_json(
+                            websocket,
+                            _rejection_payload(task_id, str(exc), "invalid_result"),
+                        )
             elif message_type == "task_error" and isinstance(task_id, str):
-                await manager.reject(device_id, websocket, task_id, str(message.get("message", "device rejected task")))
+                error_message = str(message.get("message", "device rejected task"))
+                rejected = await manager.reject(device_id, websocket, task_id, error_message)
+                if rejected:
+                    await _safe_send_json(websocket, _rejection_payload(task_id, error_message))
             elif message_type == "history_list":
-                limit = int(message.get("limit", 100))
-                offset = int(message.get("offset", 0))
-                await websocket.send_json({
-                    "type": "history_list",
-                    "data": manager.history_list(
-                        limit=max(1, min(limit, 500)),
-                        offset=max(0, offset),
-                        device_id=device_id,
-                    ),
-                })
+                try:
+                    limit = int(message.get("limit", 100))
+                    offset = int(message.get("offset", 0))
+                except (TypeError, ValueError):
+                    limit, offset = 100, 0
+                summary_flag = bool(message.get("summary", False))
+                await _safe_send_json(
+                    websocket,
+                    {
+                        "type": "history_list",
+                        "data": manager.history_list(
+                            limit=max(1, min(limit, 500)),
+                            offset=max(0, offset),
+                            device_id=device_id,
+                            summary=summary_flag,
+                        ),
+                    },
+                )
             elif message_type == "history_delete" and isinstance(message.get("id"), str):
                 await manager.history_delete(message["id"], device_id=device_id)
             elif message_type == "history_clear":

@@ -15,13 +15,16 @@ object RelayState {
 
     sealed interface Event {
         data class TaskClaimed(val taskId: String) : Event
-        data object TaskUnavailable : Event
+        data class TaskUnavailable(val taskId: String? = null) : Event
+        data class TaskRejected(val taskId: String, val message: String, val reason: String) : Event
+        data class ResultSent(val taskId: String) : Event
+        data class SendFailed(val taskId: String, val message: String) : Event
         data object HistoryChanged : Event
     }
 
     val status = MutableStateFlow(Status.DISCONNECTED)
     val tasks = MutableStateFlow<List<JSONObject>>(emptyList())
-    val events = MutableSharedFlow<Event>(extraBufferCapacity = 16)
+    val events = MutableSharedFlow<Event>(extraBufferCapacity = 32)
 
     fun setStatus(value: Status) {
         status.value = value
