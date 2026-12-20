@@ -19,6 +19,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -134,7 +135,7 @@ class ServiceRelay : Service() {
         Notifications.ensureChannel(this)
         floatingWindow = FloatingWindowController(this)
         val prefs = Prefs.get(this)
-        url = prefs.getString("url", "").orEmpty()
+        url = Prefs.relayUrl(this)
         deviceId = prefs.getString("device_id", "").orEmpty()
         deviceKey = prefs.getString("device_key", "").orEmpty()
         autoReplyEnabled = prefs.getBoolean("auto_reply_enabled", false)
@@ -289,13 +290,44 @@ class ServiceRelay : Service() {
         }
     }
 
+    /**
+     * Builds the dialable WebSocket URL. Bare hosts such as `0.0.0.0` or
+     * `192.168.1.5:8000` default to the `/ws/device` endpoint and a missing
+     * scheme defaults to `ws://`.
+     */
+    private fun requestUrl(): String {
+        var value = url.trim()
+        if (!value.startsWith("ws://") && !value.startsWith("wss://") &&
+            !value.startsWith("http://") && !value.startsWith("https://")
+        ) {
+            value = "ws://$value"
+        }
+        val scheme = if (value.startsWith("wss://")) "https" else "http"
+        val rest = value.substringAfter("://")
+        val pathStart = rest.indexOf('/')
+        val authority = if (pathStart >= 0) rest.substring(0, pathStart) else rest
+        var path = if (pathStart >= 0) rest.substring(pathStart) else ""
+        if (path.isEmpty() || path == "/") path = "/ws/device"
+        val base = if (authority.startsWith("0.0.0.0")) {
+            // Dialing the wildcard bind address means "this device".
+            authority.replaceFirst("0.0.0.0", "127.0.0.1")
+        } else {
+            authority
+        }
+        return "$scheme://$base$path".toHttpUrl().newBuilder()
+            .addQueryParameter("device_id", deviceId)
+            .addQueryParameter("protocol", "2")
+            .build()
+            .toString()
+    }
+
     private fun openSocket() {
         if (url.isEmpty()) return
         socket?.close(1000, "reconnecting")
         RelayState.setStatus(RelayState.Status.CONNECTING)
         updateServiceNotification(getString(R.string.status_connecting))
         val request = Request.Builder()
-            .url("$url?device_id=${java.net.URLEncoder.encode(deviceId, "UTF-8")}&protocol=2")
+            .url(requestUrl())
             .header("X-Device-Key", deviceKey)
             .header("X-Answerly-Protocol", "2")
             .build()

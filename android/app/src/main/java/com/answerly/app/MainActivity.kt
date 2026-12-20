@@ -260,15 +260,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun connect(url: String, deviceId: String, deviceKey: String) {
+        val trimmed = url.trim()
+        val effective = if (trimmed.isEmpty()) Prefs.DEFAULT_URL else trimmed.trimEnd('/')
+        findViewById<EditText>(R.id.urlInput).setText(effective)
+        preferences.edit().putString("url", effective).apply()
         savePreferences()
         preferences.edit().putBoolean(KEY_RELAY_ENABLED, true).apply()
         status.text = getString(R.string.status_connecting)
-        ServiceRelay.connect(this, url, deviceId, deviceKey)
+        ServiceRelay.connect(this, effective, deviceId, deviceKey)
     }
 
     private fun startRelayIfConfigured() {
         if (!preferences.getBoolean(KEY_RELAY_ENABLED, false)) return
-        val url = preferences.getString("url", "").orEmpty()
+        val url = Prefs.relayUrl(this)
         val deviceId = preferences.getString("device_id", "").orEmpty()
         val key = preferences.getString("device_key", "").orEmpty()
         if (url.isEmpty() || key.isEmpty()) return
@@ -362,7 +366,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPreferences() {
         findViewById<EditText>(R.id.urlInput).setText(
-            preferences.getString("url", "")
+            Prefs.relayUrl(this)
         )
         findViewById<EditText>(R.id.deviceIdInput).setText(
             preferences.getString("device_id", "android-1")
@@ -374,7 +378,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun savePreferences() {
         preferences.edit()
-            .putString("url", findViewById<EditText>(R.id.urlInput).text.toString())
+            .putString("url", findViewById<EditText>(R.id.urlInput).text.toString().trim())
             .putString("device_id", findViewById<EditText>(R.id.deviceIdInput).text.toString())
             .putString("device_key", deviceKey.text.toString())
             .putBoolean("auto_reply_enabled", autoReplyEnabled.isChecked)
@@ -423,7 +427,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun httpBase(): String {
-        var base = findViewById<EditText>(R.id.urlInput).text.toString().trim()
+        var base = Prefs.relayUrl(this)
         base = base.replaceFirst("^ws://", "http://").replaceFirst("^wss://", "https://")
         val marker = base.indexOf("/ws/")
         if (marker >= 0) base = base.substring(0, marker)

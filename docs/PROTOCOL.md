@@ -56,6 +56,8 @@ Connect to:
 ws://host:8000/ws/device?device_id=android-1&protocol=2
 ```
 
+The Android client defaults to `ws://0.0.0.0/ws/device` (port 8000 implied by the server's default bind). `0.0.0.0` is a wildcard bind address; the client rewrites it to `127.0.0.1` when dialing, so the default works when the relay server runs on the same device. A bare host without a path (e.g. `192.168.1.5:8000`) is completed to `/ws/device` automatically.
+
 Send the device key in `X-Device-Key` or `Authorization: Bearer <device-key>`. The Android client sends the ID as the `device_id` query parameter and the paired key in `X-Device-Key`. Authentication requires an enabled registered ID and its matching key; disabled devices and rotated keys cannot establish a connection.
 
 Protocol version is negotiated per connection: clients that advertise v2 with either the `X-Answerly-Protocol: 2` header or the `?protocol=2` query parameter receive the lightweight v2 payloads described below. Connections without either marker keep the legacy v1 behavior.

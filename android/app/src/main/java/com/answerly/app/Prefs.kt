@@ -14,6 +14,20 @@ object Prefs {
     private const val LEGACY_NAME = "manual_relay"
     private const val KEY_MIGRATED = "legacy_prefs_migrated"
 
+    /** Default relay endpoint used when the user never configured one. */
+    const val DEFAULT_URL = "ws://0.0.0.0/ws/device"
+
+    /**
+     * Returns the configured relay URL, or [DEFAULT_URL] when nothing was
+     * saved. A trailing slash is trimmed so the server appends query params
+     * without producing a doubled slash.
+     */
+    fun relayUrl(context: Context): String {
+        val saved = get(context).getString("url", "").orEmpty().trim()
+        if (saved.isEmpty()) return DEFAULT_URL
+        return saved.trimEnd('/')
+    }
+
     fun get(context: Context): SharedPreferences =
         context.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
