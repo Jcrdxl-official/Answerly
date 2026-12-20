@@ -9,7 +9,9 @@ import android.os.IBinder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -45,6 +47,7 @@ class ServiceRelay : Service() {
         const val EXTRA_ENABLED = "enabled"
 
         private const val RECONNECT_DELAY_MS = 5_000L
+        private const val NOTICE_DURATION_MS = 10_000L
 
         fun connect(context: Context, url: String, deviceId: String, deviceKey: String) {
             val intent = Intent(context, ServiceRelay::class.java)
@@ -120,6 +123,7 @@ class ServiceRelay : Service() {
     private var autoReplyEnabled: Boolean = false
     private var autoReplyContent: String = ""
     private var incomingNotice: String? = null
+    private var noticeJob: Job? = null
     private var reconnectScheduled = false
     private var stopped = false
 
@@ -253,13 +257,36 @@ class ServiceRelay : Service() {
     private fun syncFloatingWindow() {
         val enabled = Prefs.get(this).getBoolean("floating_window_enabled", false)
         val appInForeground = AppState.isForeground.value
-        if (!enabled || appInForeground) incomingNotice = null
+        // The notice is transient: while it is shown, recompute from pending tasks;
+        // when it expires, fall back to the connection status.
+        val notice = if (enabled && !appInForeground) {
+            incomingNotice?.takeIf { pendingWaitingTasks().isNotEmpty() }
+        } else {
+            incomingNotice = null
+            noticeJob?.cancel()
+            noticeJob = null
+            null
+        }
         floatingWindow.update(
             enabled = enabled,
             appInForeground = appInForeground,
             status = RelayState.status.value,
-            notice = if (enabled && !appInForeground) incomingNotice else null
+            notice = notice
         )
+    }
+
+    private fun pendingWaitingTasks(): List<JSONObject> = RelayState.tasks.value
+
+    private fun showIncomingNotice(text: String) {
+        if (AppState.isForeground.value) return
+        incomingNotice = text
+        syncFloatingWindow()
+        noticeJob?.cancel()
+        noticeJob = serviceScope.launch {
+            delay(NOTICE_DURATION_MS)
+            incomingNotice = null
+            syncFloatingWindow()
+        }
     }
 
     private fun openSocket() {
@@ -306,12 +333,13 @@ class ServiceRelay : Service() {
                                 )
                             }
                         }
-                        if (fresh.isNotEmpty() &&
-                            prefs.getBoolean("floating_window_enabled", false) &&
-                            !AppState.isForeground.value
-                        ) {
-                            incomingNotice = getString(R.string.floating_message_received)
-                            syncFloatingWindow()
+                        if (list.isNotEmpty()) {
+                            // The notice reflects whether any task is still waiting,
+                            // not only brand-new ones: the server re-sends the full
+                            // waiting list on every change and after reconnects.
+                            // showIncomingNotice ignores calls while the app is in
+                            // the foreground.
+                            showIncomingNotice(getString(R.string.floating_message_received))
                         }
                     }
                     "task_claimed" -> {
