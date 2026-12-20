@@ -464,7 +464,10 @@ button{cursor:pointer;border:1px solid #bbb;border-radius:6px;background:#fff} b
 table{width:100%;border-collapse:collapse;margin-top:1rem} th,td{text-align:left;padding:.65rem;border-bottom:1px solid #eee;vertical-align:top}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:.6rem}.error{color:#b00020}.key{background:#fff7d6;padding:.7rem;word-break:break-all}
 .muted{color:#666;font-size:.9rem}.hidden{display:none}
-select[multiple]{min-height:8rem}dialog{border:0;border-radius:12px;max-width:32rem;width:calc(100% - 2rem);box-shadow:0 2px 24px #0004}dialog::backdrop{background:#0006}
+select[multiple]{min-height:8rem}
+.device-checks{display:flex;flex-direction:column;gap:.15rem;max-height:12rem;overflow-y:auto;border:1px solid #ddd;border-radius:6px;padding:.4rem .6rem;background:#fff}
+.device-checks label{display:flex;align-items:center;gap:.45rem;margin:0;padding:.15rem 0;cursor:pointer}
+.device-checks input{width:auto;margin:0}dialog{border:0;border-radius:12px;max-width:32rem;width:calc(100% - 2rem);box-shadow:0 2px 24px #0004}dialog::backdrop{background:#0006}
 </style>
 </head>
 <body><main>
@@ -489,7 +492,7 @@ select[multiple]{min-height:8rem}dialog{border:0;border-radius:12px;max-width:32
 <div class="grid">
 <input id="name" placeholder="API 账号名称">
 <label>允许使用的设备模型（可多选）
-<select id="accountDevices" multiple size="5"></select></label>
+<div id="accountDevices" class="device-checks"></div></label>
 </div>
 <button class="primary" onclick="createAccount()">创建 API Key</button>
 <p id="secretMessage" class="key hidden" aria-live="polite"></p>
@@ -499,7 +502,7 @@ select[multiple]{min-height:8rem}dialog{border:0;border-radius:12px;max-width:32
 <form method="dialog">
 <h2>编辑 API 账号</h2>
 <label>账号名称<input id="editName"></label>
-<label>可用设备模型（可多选）<select id="editDevices" multiple size="6"></select></label>
+<label>可用设备模型（可多选）<div id="editDevices" class="device-checks"></div></label>
 <label><input id="editEnabled" type="checkbox" style="width:auto">启用 API Key</label>
 <div><button type="button" onclick="saveAccountEdit()">保存</button><button>取消</button></div>
 </form>
@@ -516,8 +519,8 @@ async function logout(){await api('/admin/api/logout',{method:'POST'});showLogin
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function accountRow(a){const models=a.device_ids.length?a.device_ids.map(esc).join(', '):'（未分配模型）';return `<tr><td>${esc(a.name)}</td><td>${models}</td><td>${esc(a.key_prefix)}…</td><td>${a.enabled?'启用':'停用'}</td><td><button onclick="toggleAccount('${a.id}',${!a.enabled})">${a.enabled?'停用':'启用'}</button> <button onclick="editAccount('${a.id}')">编辑</button> <button onclick="regenerateAccountKey('${a.id}')">轮换 Key</button> <button onclick="removeAccount('${a.id}')">删除</button></td></tr>`}
 function deviceRow(d){return `<tr><td>${esc(d.device_id)}</td><td>${esc(d.key_prefix)}…</td><td>${d.enabled?'启用':'停用'}</td><td><button onclick="toggleDevice('${esc(d.device_id)}',${!d.enabled})">${d.enabled?'停用':'启用'}</button> <button onclick="regenerateDeviceKey('${esc(d.device_id)}')">轮换密钥</button> <button onclick="removeDevice('${esc(d.device_id)}')">删除</button></td></tr>`}
-function setDeviceOptions(select,selected=[]){select.innerHTML=registeredDevices.map(d=>`<option value="${esc(d.device_id)}">${esc(d.device_id)}${d.enabled?'':'（已停用）'}</option>`).join('');for(const option of select.options)option.selected=selected.includes(option.value)}
-function selectedDeviceIds(select){return Array.from(select.selectedOptions).map(option=>option.value)}
+function setDeviceOptions(container,selected=[]){container.innerHTML=registeredDevices.length?registeredDevices.map(d=>`<label><input type="checkbox" value="${esc(d.device_id)}"${selected.includes(d.device_id)?' checked':''}>${esc(d.device_id)}${d.enabled?'':'（已停用）'}</label>`).join(''):'<span class="muted">暂无设备，请先在上方登记</span>'}
+function selectedDeviceIds(container){return Array.from(container.querySelectorAll('input[type=checkbox]:checked')).map(input=>input.value)}
 function showSecret(text){$('secretMessage').textContent=text;$('secretMessage').classList.remove('hidden')}
 async function load(){try{const [a,d]=await Promise.all([api('/admin/api/accounts'),api('/admin/api/devices')]);registeredDevices=d.data;setDeviceOptions($('accountDevices'));$('deviceRows').innerHTML=d.data.map(deviceRow).join('');$('accountRows').innerHTML=a.data.map(accountRow).join('');$('loadError').textContent=''}catch(e){$('loadError').textContent=e.message}}
 async function createDevice(){try{const d=await api('/admin/api/devices',{method:'POST',body:JSON.stringify({device_id:$('newDeviceId').value})});showSecret('设备 '+d.device_id+' 的密钥（仅显示一次），请复制到 APK： '+d.device_key);$('newDeviceId').value='';await load()}catch(e){showSecret(e.message)}}
