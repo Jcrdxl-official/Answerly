@@ -481,8 +481,7 @@ select[multiple]{min-height:8rem}
 <section id="app" class="hidden">
 <button onclick="logout()">退出</button>
 <p id="loadError" class="error"></p>
-<h2>设备</h2>
-<p class="muted">设备 ID 同时作为 API 模型名。设备密钥只在登记或轮换时显示，请立即复制到对应 APK。</p>
+<h2>模型</h2>
 <div class="grid">
 <input id="newDeviceId" placeholder="模型名">
 <button class="primary" onclick="createDevice()">登记模型名并生成密钥</button>
