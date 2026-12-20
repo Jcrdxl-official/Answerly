@@ -108,4 +108,18 @@
     <string name="image">[图片]</string>
     <string name="image_decode_failed">图片无法解码</string>
     <string name="image_invalid">图片编码无效</string>
+    <string name="image_too_large">图片过大</string>
+    <string name="image_loading">图片加载中…</string>
+    <string name="image_processing">正在处理图片…</string>
+    <string name="image_add_failed">图片处理失败，请重试</string>
+    <string name="image_too_many">最多只能添加 %1$d 张图片</string>
+    <string name="image_total_too_large">图片总大小超过 10 MB 限制</string>
+    <string name="task_missing">任务不存在或已失效</string>
+    <string name="task_rejected_default">任务被拒绝</string>
+    <string name="task_rejected_toast">任务被拒绝：%1$s</string>
+    <string name="send_failed_not_connected">未连接到服务器</string>
+    <string name="send_failed_empty">回答内容为空</string>
+    <string name="send_failed_toast">发送失败：%1$s</string>
+    <string name="history_detail_loading">正在加载详情…</string>
+    <string name="history_detail_failed">加载详情失败：%1$s</string>
 </resources>

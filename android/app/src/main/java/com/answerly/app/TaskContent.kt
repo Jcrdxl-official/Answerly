@@ -115,13 +115,19 @@ object TaskStore {
     fun put(task: JSONObject): String? {
         val taskId = task.optString("task_id")
         if (taskId.isEmpty()) return null
-        tasks.remove(taskId)
-        tasks[taskId] = task
+        putKeyed(taskId, task)
+        return taskId
+    }
+
+    @Synchronized
+    fun putKeyed(key: String, task: JSONObject) {
+        if (key.isEmpty()) return
+        tasks.remove(key)
+        tasks[key] = task
         while (tasks.size > MAX_TASKS) {
             val oldest = tasks.keys.firstOrNull() ?: break
             tasks.remove(oldest)
         }
-        return taskId
     }
 
     @Synchronized

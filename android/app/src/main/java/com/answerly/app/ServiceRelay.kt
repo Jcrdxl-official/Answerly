@@ -68,14 +68,14 @@ class ServiceRelay : Service() {
             )
         }
 
-        fun sendResult(context: Context, taskId: String, content: String) {
-            start(
-                context,
-                Intent(context, ServiceRelay::class.java)
-                    .setAction(ACTION_RESULT)
-                    .putExtra(EXTRA_TASK_ID, taskId)
-                    .putExtra(EXTRA_CONTENT, content)
-            )
+        fun sendResult(context: Context, taskId: String, content: String? = null) {
+            val intent = Intent(context, ServiceRelay::class.java)
+                .setAction(ACTION_RESULT)
+                .putExtra(EXTRA_TASK_ID, taskId)
+            if (content != null) {
+                intent.putExtra(EXTRA_CONTENT, content)
+            }
+            start(context, intent)
         }
 
         fun updateAutoReply(context: Context, enabled: Boolean, content: String) {
@@ -165,18 +165,42 @@ class ServiceRelay : Service() {
                 stopSelf()
             }
             ACTION_CLAIM -> intent.getStringExtra(EXTRA_TASK_ID)?.let { taskId ->
-                socket?.send(JSONObject().put("type", "task_claim").put("task_id", taskId).toString())
+                val payload = JSONObject()
+                    .put("type", "task_claim")
+                    .put("task_id", taskId)
+                    .toString()
+                val current = socket
+                if (current == null || !current.send(payload)) {
+                    RelayState.emit(
+                        RelayState.Event.SendFailed(taskId, getString(R.string.send_failed_not_connected))
+                    )
+                }
             }
             ACTION_RESULT -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return START_STICKY
-                val content = intent.getStringExtra(EXTRA_CONTENT).orEmpty()
+                val textContent = intent.getStringExtra(EXTRA_CONTENT)
+                val content = textContent ?: ResultStore.get(taskId)
+                if (content == null) {
+                    RelayState.emit(RelayState.Event.SendFailed(taskId, getString(R.string.send_failed_empty)))
+                    return START_STICKY
+                }
                 val payload = JSONObject()
                     .put("type", "task_result")
                     .put("task_id", taskId)
                     .put("content", parseContent(content))
                     .put("finish_reason", "stop")
-                socket?.send(payload.toString())
+                    .toString()
+                val current = socket
+                if (current == null || !current.send(payload)) {
+                    RelayState.emit(
+                        RelayState.Event.SendFailed(taskId, getString(R.string.send_failed_not_connected))
+                    )
+                    openSocket()
+                    return START_STICKY
+                }
                 Notifications.cancelTask(this, taskId)
+                ResultStore.remove(taskId)
+                RelayState.emit(RelayState.Event.ResultSent(taskId))
             }
             ACTION_UPDATE_AUTO_REPLY -> {
                 autoReplyEnabled = intent.getBooleanExtra(EXTRA_ENABLED, false)
@@ -239,8 +263,9 @@ class ServiceRelay : Service() {
         RelayState.setStatus(RelayState.Status.CONNECTING)
         updateServiceNotification(getString(R.string.status_connecting))
         val request = Request.Builder()
-            .url("$url?device_id=${java.net.URLEncoder.encode(deviceId, "UTF-8")}")
+            .url("$url?device_id=${java.net.URLEncoder.encode(deviceId, "UTF-8")}&protocol=2")
             .header("X-Device-Key", deviceKey)
+            .header("X-Answerly-Protocol", "2")
             .build()
         socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -269,12 +294,33 @@ class ServiceRelay : Service() {
                         val prefs = Prefs.get(this@ServiceRelay)
                         if (prefs.getBoolean("notify_new_task", true)) {
                             fresh.forEach {
-                                Notifications.notifyNewTask(this@ServiceRelay, it.optString("task_id"), taskSummary(it))
+                                Notifications.notifyNewTask(
+                                    this@ServiceRelay,
+                                    it.optString("task_id"),
+                                    taskSummary(it)
+                                )
                             }
                         }
                     }
-                    "task_claimed" -> RelayState.emit(RelayState.Event.TaskClaimed(message.optString("task_id")))
-                    "task_unavailable" -> RelayState.emit(RelayState.Event.TaskUnavailable)
+                    "task_claimed" -> {
+                        val taskId = message.optString("task_id")
+                        val claimed = message.optJSONObject("task")
+                            ?: RelayState.tasks.value.firstOrNull { it.optString("task_id") == taskId }
+                        if (claimed != null) {
+                            TaskStore.putKeyed(taskId, claimed)
+                        }
+                        RelayState.emit(RelayState.Event.TaskClaimed(taskId))
+                    }
+                    "task_unavailable" -> RelayState.emit(
+                        RelayState.Event.TaskUnavailable(message.optString("task_id").ifEmpty { null })
+                    )
+                    "task_rejected", "task_error" -> {
+                        val taskId = message.optString("task_id")
+                        val reason = message.optString("reason", "task_rejected")
+                        val errorMessage = message.optString("message")
+                            .ifEmpty { getString(R.string.task_rejected_default) }
+                        RelayState.emit(RelayState.Event.TaskRejected(taskId, errorMessage, reason))
+                    }
                     "history_deleted", "history_cleared" -> RelayState.emit(RelayState.Event.HistoryChanged)
                 }
             }
@@ -334,11 +380,6 @@ class ServiceRelay : Service() {
         content
     }
 
-    private fun taskSummary(task: JSONObject): String {
-        val messages = task.optJSONArray("messages") ?: return getString(R.string.task_new)
-        if (messages.length() == 0) return getString(R.string.task_new)
-        val last = messages.getJSONObject(messages.length() - 1)
-        return last.optString("content", "").replace("\n", " ").take(100)
-            .ifEmpty { getString(R.string.task_new) }
-    }
+    private fun taskSummary(task: JSONObject): String =
+        TaskContent.taskSummary(task, getString(R.string.task_new))
 }

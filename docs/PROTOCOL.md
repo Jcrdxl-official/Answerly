@@ -17,15 +17,28 @@ Response:
       "id": "android-1",
       "object": "model",
       "created": 0,
-      "owned_by": "answerly"
+      "owned_by": "answerly",
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text", "image"],
+      "capabilities": {
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text", "image"]
+      },
+      "architecture": {
+        "modality": "text+image->text+image",
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text", "image"]
+      }
     }
   ]
 }
 ```
 
+Every model declares text and image input/output modalities at the top level, under `capabilities`, and under `architecture`, so OpenAI-compatible clients that inspect any of these fields recognize that the routed Android client can accept and return images.
+
 ### `POST /v1/chat/completions`
 
-The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. The `model` must be a device ID returned by `/v1/models` for this API key. The server sends the task only to that device; it never broadcasts the conversation or falls back to another device. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
+The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. Message content may be a plain string or a content array of `text`, `image`, and `image_url` items. Inbound chat requests are validated before dispatch: JPEG, PNG, and WebP only, at most 5 images per request, 10 MB per image, and 10 MB combined decoded image bytes; invalid requests fail with HTTP 400/413 and `{"detail": {"error": {"message", "type"}}}`. The `model` must be a device ID returned by `/v1/models` for this API key. The server sends the task only to that device; it never broadcasts the conversation or falls back to another device. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
 
 The server keeps each HTTP request as an independent queued task. If the selected device is offline when a request arrives, the request remains queued for that device and waits until it connects. The request waits until its task is claimed and answered, or until `RELAY_TASK_TIMEOUT_SECONDS` is reached (HTTP 504). If the selected device disconnects after claiming a task, that task returns to its waiting list when the same device reconnects.
 
@@ -40,12 +53,14 @@ On startup, each `RELAY_DEVICE_KEYS` device ID is processed at most once. Entrie
 Connect to:
 
 ```text
-ws://host:8000/ws/device?device_id=android-1
+ws://host:8000/ws/device?device_id=android-1&protocol=2
 ```
 
 Send the device key in `X-Device-Key` or `Authorization: Bearer <device-key>`. The Android client sends the ID as the `device_id` query parameter and the paired key in `X-Device-Key`. Authentication requires an enabled registered ID and its matching key; disabled devices and rotated keys cannot establish a connection.
 
-The server sends only tasks targeted to this device:
+Protocol version is negotiated per connection: clients that advertise v2 with either the `X-Answerly-Protocol: 2` header or the `?protocol=2` query parameter receive the lightweight v2 payloads described below. Connections without either marker keep the legacy v1 behavior.
+
+The server sends only tasks targeted to this device. For protocol v2 the `task_available` payload is lightweight: it lists waiting tasks without message bodies so large image tasks never cross the WebSocket as inline base64 on initial listing.
 
 ```json
 {
@@ -53,13 +68,19 @@ The server sends only tasks targeted to this device:
   "tasks": [
     {
       "task_id": "uuid",
+      "account_name": "default",
+      "account_id": "acct-1",
       "model": "android-1",
-      "messages": [{"role": "user", "content": "Hello"}],
-      "created": 1730000000
+      "created": 1730000000,
+      "preview": "user: Hello",
+      "message_count": 1,
+      "image_count": 0
     }
   ]
 }
 ```
+
+Legacy v1 connections still receive the full `messages` array in `task_available`.
 
 The Android client claims one selected task:
 
@@ -70,7 +91,23 @@ The Android client claims one selected task:
 }
 ```
 
-The server replies with `task_claimed` or `task_unavailable`. After `task_claimed`, the Android client answers:
+The server replies with `task_claimed` or `task_unavailable`. For protocol v2, a successful `task_claimed` includes the full `task` object (`task_id`, `account_name`, `account_id`, `model`, `messages`, `created`) so the client fetches the payload only for the task it actually claims:
+
+```json
+{
+  "type": "task_claimed",
+  "task_id": "uuid",
+  "reason": "claimed",
+  "task": {
+    "task_id": "uuid",
+    "model": "android-1",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "created": 1730000000
+  }
+}
+```
+
+After `task_claimed`, the Android client answers:
 
 ```json
 {
@@ -93,6 +130,19 @@ or rejects a task:
 
 The server ignores unknown task IDs and rejects malformed messages. A device can claim one task at a time; other tasks remain visible and waiting.
 
+When a `task_result` cannot be accepted (invalid content, expired or unclaimed task, or a task no longer active), the server replies to protocol v2 connections with:
+
+```json
+{
+  "type": "task_rejected",
+  "task_id": "uuid",
+  "message": "task is not claimed by this device or is no longer active",
+  "reason": "task_unavailable"
+}
+```
+
+`reason` is `task_rejected` for `task_error`, `invalid_result` for rejected content, and `task_unavailable` when the task is no longer active. The Android client shows the message and restores the pending task so the user can retry. Legacy v1 connections do not receive this notification.
+
 ### Image replies
 
 The Android client can send a text-only reply as before, or a multimodal content array:
@@ -109,7 +159,7 @@ The Android client can send a text-only reply as before, or a multimodal content
 }
 ```
 
-The server accepts JPEG, PNG, and WebP images, up to 5 images per reply, 10 MB per image, and 20 MB total. The OpenAI-compatible response preserves the content array. The Android MVP selects images from the system photo picker and previews them before sending.
+The server accepts JPEG, PNG, and WebP images, up to 5 images per reply, 10 MB per image, and 10 MB total decoded image bytes. Invalid results are rejected and, on protocol v2, reported with `task_rejected` (`reason: "invalid_result"`); the HTTP request fails with HTTP 502 and error type `invalid_task_result` (reason `invalid_result`). The OpenAI-compatible response preserves the content array. The Android client sends an optional `text` item first, followed by `image` items, selects images from the system photo picker, compresses them asynchronously within the same limits, previews them before sending, and keeps the reply out of Binder transaction extras by handoff through an in-process store.
 
 ## Chat history
 
@@ -119,9 +169,9 @@ An API key must specify `device_id` and may only access a device assigned to tha
 
 Existing rows with a non-null `device_id` are immediately visible only within that device partition, including rows whose `account_id` is null; no data copy or rewrite is needed. Rows whose `device_id` is null remain unassigned and are not exposed to any device. Do not infer their device from an account or message content. If later migration is needed, back up the database, verify each candidate row's routing provenance from trusted metadata, and assign only confirmed rows in an explicit transaction; leave ambiguous rows unassigned.
 
-### `GET /v1/history?device_id=android-1&limit=100&offset=0`
+### `GET /v1/history?device_id=android-1&limit=100&offset=0&summary=1`
 
-Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a device key (`X-Device-Key`). API-key requests must include an assigned `device_id`; device-key requests may omit it.
+Requires an API key (`Authorization: Bearer <api-key>` or `X-API-Key`) or a device key (`X-Device-Key`). API-key requests must include an assigned `device_id`; device-key requests may omit it. Passing `summary=1` (or `true`/`yes`/`on`) returns sanitized entries: image `data` payloads and base64 data URLs are omitted (`"omitted": true`), long text is truncated, and `"summary": true` is added, so history lists stay small. `GET /v1/history/{id}` still returns the full entry for detail display.
 
 ```json
 {
@@ -160,10 +210,10 @@ API-key requests must include `?device_id=<assigned-device-id>`. A device-key re
 Devices may also manage their own history over the authenticated WebSocket:
 
 ```json
-{"type": "history_list", "limit": 100, "offset": 0}
+{"type": "history_list", "limit": 100, "offset": 0, "summary": true}
 ```
 
-The server replies with `{"type": "history_list", "data": [...]}`.
+The server replies with `{"type": "history_list", "data": [...]}`; `summary: true` applies the same sanitization as the HTTP `summary` parameter.
 
 ```json
 {"type": "history_delete", "id": "uuid"}
