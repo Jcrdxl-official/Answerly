@@ -286,15 +286,17 @@ class ChatActivity : AppCompatActivity() {
 
     private fun decodeSampledFromUri(uri: Uri, maxEdge: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use { input ->
+        val boundsStream = contentResolver.openInputStream(uri) ?: return null
+        boundsStream.use { input ->
             BitmapFactory.decodeStream(input, null, bounds)
-        } ?: return null
+        }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val options = BitmapFactory.Options().apply {
             inSampleSize = ChatBubbles.sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = contentResolver.openInputStream(uri)?.use { input ->
+        val decodeStream = contentResolver.openInputStream(uri) ?: return null
+        val decoded = decodeStream.use { input ->
             BitmapFactory.decodeStream(input, null, options)
         } ?: return null
         val longest = maxOf(decoded.width, decoded.height)
