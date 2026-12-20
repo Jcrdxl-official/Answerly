@@ -468,6 +468,12 @@ select[multiple]{min-height:8rem}
 .device-checks{display:flex;flex-direction:column;gap:.15rem;max-height:12rem;overflow-y:auto;border:1px solid #ddd;border-radius:6px;padding:.4rem .6rem;background:#fff}
 .device-checks label{display:flex;align-items:center;gap:.45rem;margin:0;padding:.15rem 0;cursor:pointer}
 .device-checks input{width:auto;margin:0}dialog{border:0;border-radius:12px;max-width:32rem;width:calc(100% - 2rem);box-shadow:0 2px 24px #0004}dialog::backdrop{background:#0006}
+#tourSpot{position:fixed;border-radius:8px;box-shadow:0 0 0 9999px #0009;pointer-events:none;transition:top .25s,left .25s,width .25s,height .25s;z-index:1000}
+#tourCard{position:fixed;z-index:1001;background:#fff;border-radius:10px;padding:1rem 1.1rem;max-width:22rem;box-shadow:0 4px 24px #0005}
+#tourCard h3{margin:.1rem 0 .4rem}#tourCard p{margin:.2rem 0 .7rem;color:#444;font-size:.92rem}
+#tourCard .tour-nav{display:flex;align-items:center;gap:.5rem}#tourCard .tour-nav .spacer{flex:1}
+#tourStep{color:#666;font-size:.85rem}
+@media (max-width:640px){#tourCard{left:1rem!important;right:1rem;max-width:none;bottom:1rem!important;top:auto!important}}
 </style>
 </head>
 <body><main>
@@ -479,7 +485,7 @@ select[multiple]{min-height:8rem}
 <button class="primary" onclick="login()">登录</button><p id="loginError" class="error"></p>
 </section>
 <section id="app" class="hidden">
-<button onclick="logout()">退出</button>
+<button onclick="logout()">退出</button> <button onclick="startTour()">使用引导</button>
 <p id="loadError" class="error"></p>
 <h2>模型</h2>
 <div class="grid">
@@ -506,6 +512,17 @@ select[multiple]{min-height:8rem}
 <div><button type="button" onclick="saveAccountEdit()">保存</button><button>取消</button></div>
 </form>
 </dialog>
+<div id="tourSpot" class="hidden"></div>
+<div id="tourCard" class="hidden" role="dialog" aria-label="使用引导">
+<h3 id="tourTitle"></h3>
+<p id="tourBody"></p>
+<div class="tour-nav">
+<span id="tourStep"></span><span class="spacer"></span>
+<button onclick="tourPrev()">上一步</button>
+<button class="primary" id="tourNext" onclick="tourNextStep()">下一步</button>
+<button onclick="tourEnd()">跳过</button>
+</div>
+</div>
 <script>
 const $=id=>document.getElementById(id);
 let registeredDevices=[];
@@ -532,6 +549,19 @@ async function editAccount(id){try{const a=await api('/admin/api/accounts/'+id);
 async function saveAccountEdit(){try{await api('/admin/api/accounts/'+editingAccountId,{method:'PUT',body:JSON.stringify({name:$('editName').value,device_ids:selectedDeviceIds($('editDevices')),enabled:$('editEnabled').checked})});$('editDialog').close();await load()}catch(e){alert(e.message)}}
 async function regenerateAccountKey(id){if(!confirm('轮换后旧 API Key 立即失效。继续？'))return;try{const d=await api('/admin/api/accounts/'+id+'/regenerate-key',{method:'POST'});showSecret('新 API Key（仅显示一次）： '+d.api_key)}catch(e){alert(e.message)}}
 async function removeAccount(id){if(!confirm('删除此 API 账号？'))return;try{await api('/admin/api/accounts/'+id,{method:'DELETE'});await load()}catch(e){alert(e.message)}}
+const TOUR_STEPS=[
+{el:'newDeviceId',title:'第 1 步：登记模型',body:'输入模型名（例如 qwen-vl），点击「登记模型名并生成密钥」。生成的设备密钥只会显示一次，请立即复制填入 APK 的服务端配置。'},
+{el:'deviceRows',title:'第 2 步：管理模型',body:'这里列出所有已登记的模型。可以停用、轮换密钥或删除。注意：删除前需先把该模型从所有 API 账号中移除。'},
+{el:'accountDevices',title:'第 3 步：分配可用模型',body:'创建 API Key 时，在这里勾选允许使用的模型。没勾选的模型将无法通过该 Key 调用。'},
+{el:'secretMessage',title:'第 4 步：复制 API Key',body:'点击「创建 API Key」后，生成的 Key 只会在这里显示一次，请立即复制保存到客户端。'},
+{el:'accountRows',title:'第 5 步：管理 API 账号',body:'可以编辑账号（改名称、调整可用模型）、停用、轮换 Key 或删除。配置完成后，客户端即可通过该 Key 调用模型。'}];
+let tourIndex=0;
+function tourRender(){const step=TOUR_STEPS[tourIndex];const target=document.getElementById(step.el);if(!target){tourEnd();return}target.scrollIntoView({block:'center',behavior:'smooth'});const rect=target.getBoundingClientRect();const pad=6;const spot=$('tourSpot');spot.classList.remove('hidden');spot.style.top=(rect.top-pad)+'px';spot.style.left=(rect.left-pad)+'px';spot.style.width=(rect.width+pad*2)+'px';spot.style.height=(rect.height+pad*2)+'px';$('tourTitle').textContent=step.title;$('tourBody').textContent=step.body;$('tourStep').textContent=(tourIndex+1)+' / '+TOUR_STEPS.length;$('tourNext').textContent=tourIndex===TOUR_STEPS.length-1?'完成':'下一步';const card=$('tourCard');card.classList.remove('hidden');const cw=card.offsetWidth,ch=card.offsetHeight;let top=rect.bottom+12;if(top+ch>window.innerHeight-8)top=Math.max(8,rect.top-ch-12);let left=Math.min(Math.max(8,rect.left),window.innerWidth-cw-8);card.style.top=top+'px';card.style.left=left+'px'}
+function startTour(){tourIndex=0;tourRender()}
+function tourNextStep(){if(tourIndex>=TOUR_STEPS.length-1){tourEnd();return}tourIndex++;tourRender()}
+function tourPrev(){if(tourIndex>0){tourIndex--;tourRender()}}
+function tourEnd(){$('tourSpot').classList.add('hidden');$('tourCard').classList.add('hidden')}
+window.addEventListener('resize',()=>{if(!$('tourCard').classList.contains('hidden'))tourRender()});
 api('/admin/api/accounts').then(showApp).catch(showLogin);
 </script></main></body></html>"""
 
