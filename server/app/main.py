@@ -193,6 +193,23 @@ def _openai_content(content: Any) -> Any:
     return normalized
 
 
+def _openai_images(content: Any) -> list[dict[str, Any]]:
+    # RikkaHub and similar OpenAI-compatible clients read assistant images from a
+    # top-level `images` array instead of `image_url` blocks inside `content`.
+    if not isinstance(content, list):
+        return []
+    images = []
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") != "image":
+            continue
+        mime_type = item.get("mime_type", "image/jpeg")
+        images.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime_type};base64,{item['data']}"},
+        })
+    return images
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
@@ -289,6 +306,12 @@ async def chat_completions(
     except TaskError as exc:
         raise HTTPException(status_code=502, detail={"error": {"message": str(exc), "type": "device_error"}}) from exc
 
+    content = _openai_content(result["content"])
+    images = _openai_images(result["content"])
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if images:
+        message["images"] = images
+
     response = {
         "id": f"chatcmpl-{result['task_id']}",
         "object": "chat.completion",
@@ -296,7 +319,7 @@ async def chat_completions(
         "model": request.model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": _openai_content(result["content"])},
+            "message": message,
             "finish_reason": result.get("finish_reason", "stop"),
         }],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -306,7 +329,17 @@ async def chat_completions(
 
     chunk_id = response["id"]
     created = response["created"]
-    content = _openai_content(result["content"])
+
+    def delta_chunks():
+        if not images:
+            yield {"content": content}
+            return
+        # RikkaHub 3.4.0 appends consecutive streamed image deltas into one image
+        # unless a non-empty text delta separates them, so emit one image per delta
+        # and separate additional images with a newline.
+        yield {"content": content, "images": [images[0]]}
+        for image in images[1:]:
+            yield {"content": "\n", "images": [image]}
 
     def event_stream():
         role_chunk = {
@@ -316,21 +349,23 @@ async def chat_completions(
             "model": request.model,
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
         }
-        content_chunk = {
-            "id": chunk_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": request.model,
-            "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
-        }
-        final_chunk = {
+        chunks = [role_chunk]
+        for delta in delta_chunks():
+            chunks.append({
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": request.model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            })
+        chunks.append({
             "id": chunk_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": request.model,
             "choices": [{"index": 0, "delta": {}, "finish_reason": response["choices"][0]["finish_reason"]}],
-        }
-        for chunk in (role_chunk, content_chunk, final_chunk):
+        })
+        for chunk in chunks:
             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
 

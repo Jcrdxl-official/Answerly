@@ -236,9 +236,62 @@ def test_end_to_end_image_answer(client: TestClient) -> None:
             return await asyncio.gather(request(), answer())
 
         result, _ = asyncio.run(run_both())
-        image = result["choices"][0]["message"]["content"][1]
+        message = result["choices"][0]["message"]
+        image = message["content"][1]
         assert image["type"] == "image_url"
         assert image["image_url"]["url"].startswith("data:image/png;base64,")
+        assert message["images"] == [image]
+
+
+def test_image_only_result_exposes_top_level_images_in_nonstream_and_stream(client: TestClient) -> None:
+    main.history.clear(device_id="test-device")
+    image = base64.b64encode(b"only-image").decode()
+    expected = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}}
+    for stream in (False, True):
+        with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+            async def request() -> object:
+                return await asyncio.to_thread(
+                    lambda: client.post(
+                        "/v1/chat/completions",
+                        headers=headers(),
+                        json={
+                            "model": "test-device",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "只发一张图"}],
+                        },
+                    )
+                )
+
+            async def answer() -> None:
+                available = await asyncio.to_thread(device.receive_json)
+                while not available["tasks"]:
+                    available = await asyncio.to_thread(device.receive_json)
+                task = available["tasks"][0]
+                await asyncio.to_thread(device.send_json, {"type": "task_claim", "task_id": task["task_id"]})
+                await asyncio.to_thread(device.receive_json)
+                await asyncio.to_thread(device.send_json, {
+                    "type": "task_result",
+                    "task_id": task["task_id"],
+                    "content": [{"type": "image", "mime_type": "image/jpeg", "data": image}],
+                })
+
+            async def run_both() -> tuple[object, None]:
+                return await asyncio.gather(request(), answer())
+
+            response, _ = asyncio.run(run_both())
+            if not stream:
+                message = response.json()["choices"][0]["message"]
+                assert message["content"] == [expected]
+                assert message["images"] == [expected]
+            else:
+                deltas = []
+                for line in response.text.splitlines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    deltas.append(json.loads(line[6:])["choices"][0]["delta"])
+                assert [delta for delta in deltas if "images" in delta] == [
+                    {"content": [expected], "images": [expected]}
+                ]
 
 
 def test_task_timeout(client: TestClient) -> None:
@@ -865,22 +918,35 @@ def test_mixed_text_and_multiple_images_result_preserved_in_nonstream_and_stream
 
             response, _ = asyncio.run(run_both())
             if not stream:
-                content = response.json()["choices"][0]["message"]["content"]
+                message = response.json()["choices"][0]["message"]
+                content = message["content"]
+                images = message["images"]
+                stream_deltas = []
             else:
                 content = None
+                images = []
+                stream_deltas = []
                 for line in response.text.splitlines():
                     if not line.startswith("data: ") or line == "data: [DONE]":
                         continue
                     chunk = json.loads(line[6:])
                     delta = chunk["choices"][0]["delta"]
-                    if "content" in delta:
+                    if content is None and "content" in delta:
                         content = delta["content"]
+                    images.extend(delta.get("images", []))
+                    stream_deltas.append(delta)
                 assert content is not None
             assert content[0] == {"type": "text", "text": "说明文字"}
             assert content[1]["type"] == "image_url"
             assert content[1]["image_url"]["url"] == f"data:image/png;base64,{image_a}"
             assert content[2]["type"] == "image_url"
             assert content[2]["image_url"]["url"] == f"data:image/jpeg;base64,{image_b}"
+            assert images == content[1:]
+            if stream:
+                assert [delta for delta in stream_deltas if "images" in delta] == [
+                    {"content": content, "images": [content[1]]},
+                    {"content": "\n", "images": [content[2]]},
+                ]
 
         entries = main.history.list(device_id="test-device")
         assert len(entries) == 1
