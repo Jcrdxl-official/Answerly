@@ -28,6 +28,10 @@ class AllDevicesDisconnected(TaskError):
     pass
 
 
+class DeviceOffline(TaskError):
+    error_type = "device_offline"
+
+
 class TaskTimedOut(TaskError):
     status_code = 504
 
@@ -79,6 +83,9 @@ class TaskManager:
             "finish_reason": "stop",
             "created": int(time.time()),
         }
+
+    def device_auto_reply(self, device_id: str) -> str | None:
+        return self._auto_replies.get(device_id)
 
     async def connect(
         self,
@@ -162,6 +169,18 @@ class TaskManager:
             )
             return automatic
         async with self._lock:
+            if target_device_id is not None and target_device_id not in self._devices:
+                auto_reply = self._auto_replies.get(target_device_id)
+                if auto_reply:
+                    return {
+                        "task_id": str(uuid.uuid4()),
+                        "content": auto_reply,
+                        "finish_reason": "stop",
+                        "created": int(time.time()),
+                    }
+                raise DeviceOffline(
+                    f"device '{target_device_id}' is offline and has no auto-reply configured"
+                )
             task_id = str(uuid.uuid4())
             task = QueuedTask(
                 task_id=task_id,

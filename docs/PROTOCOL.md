@@ -40,7 +40,7 @@ Every model declares text and image input/output modalities at the top level, un
 
 The request accepts the usual `model`, `messages`, and optional `temperature`, `max_tokens`, and `metadata` fields. Message content may be a plain string or a content array of `text`, `image`, and `image_url` items. Inbound chat requests are validated before dispatch: JPEG, PNG, and WebP only, at most 5 images per request, 10 MB per image, and 10 MB combined decoded image bytes; invalid requests fail with HTTP 400/413 and `{"detail": {"error": {"message", "type"}}}`. The `model` must be a device ID returned by `/v1/models` for this API key. The server sends the task only to that device; it never broadcasts the conversation or falls back to another device. Both `stream: false` and `stream: true` are supported. Streaming emits standard Server-Sent Events after the Android client has supplied the complete manual answer; it does not generate tokens incrementally.
 
-The server keeps each HTTP request as an independent queued task. If the selected device is offline when a request arrives, the request remains queued for that device and waits until it connects. The request waits until its task is claimed and answered, or until `RELAY_TASK_TIMEOUT_SECONDS` is reached (HTTP 504). If the selected device disconnects after claiming a task, that task returns to its waiting list when the same device reconnects.
+The server keeps each HTTP request as an independent queued task. If the selected device is offline when a request arrives, the server fails fast with HTTP 503 (`{"detail": {"error": {"type": "device_offline"}}}`) unless that device has an auto-reply configured, in which case the auto-reply content is returned immediately. If the device is online, the request waits until its task is claimed and answered, or until `RELAY_TASK_TIMEOUT_SECONDS` is reached (HTTP 504). If the selected device disconnects after claiming a task, that task returns to its waiting list when the same device reconnects.
 
 ### API account administration
 
@@ -236,4 +236,4 @@ The Android client may send the following message after connecting:
 }
 ```
 
-The server stores the configuration by device ID for compatibility. Model-targeted API requests always queue for the selected device until it connects or the request times out; this setting is not used as an API fallback.
+The server stores the configuration by device ID for compatibility. When the configured device is offline, model-targeted API requests for that device receive this auto-reply content immediately instead of failing with `device_offline`; if no auto-reply is configured, the request fails fast with HTTP 503.

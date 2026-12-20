@@ -16,6 +16,7 @@ from .devices import Device, DeviceStore
 from .history import HistoryStore
 from .tasks import (
     AllDevicesDisconnected,
+    DeviceOffline,
     InvalidResultError,
     NoDeviceConnected,
     TaskError,
@@ -290,6 +291,8 @@ async def chat_completions(
         raise HTTPException(status_code=503, detail={"error": {"message": str(exc), "type": "device_unavailable"}}) from exc
     except AllDevicesDisconnected as exc:
         raise HTTPException(status_code=503, detail={"error": {"message": str(exc), "type": "device_disconnected"}}) from exc
+    except DeviceOffline as exc:
+        raise HTTPException(status_code=503, detail={"error": {"message": str(exc), "type": "device_offline"}}) from exc
     except TaskTimedOut as exc:
         raise HTTPException(status_code=504, detail={"error": {"message": str(exc), "type": "timeout"}}) from exc
     except InvalidResultError as exc:

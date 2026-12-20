@@ -16,7 +16,7 @@ from app import main
 from app.accounts import AccountStore
 from app.devices import DeviceStore
 from app.history import HistoryStore
-from app.tasks import TaskManager
+from app.tasks import DeviceOffline, TaskManager
 
 
 @pytest.fixture
@@ -144,22 +144,38 @@ def test_admin_device_key_is_one_time_and_rotation_revokes_old_key(
         assert device.receive_json() == {"type": "task_available", "tasks": []}
 
 
-def test_chat_without_device_waits_until_timeout(client: TestClient) -> None:
+def test_chat_without_device_fails_fast_without_auto_reply(client: TestClient) -> None:
     response = client.post(
         "/v1/chat/completions",
         headers=headers(),
         json={"model": "test-device", "messages": [{"role": "user", "content": "Hi"}]},
     )
-    assert response.status_code == 504
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"]["type"] == "device_offline"
 
 
-def test_streaming_without_device_waits_until_timeout(client: TestClient) -> None:
+def test_streaming_without_device_fails_fast_without_auto_reply(client: TestClient) -> None:
     response = client.post(
         "/v1/chat/completions",
         headers=headers(),
         json={"model": "test-device", "stream": True, "messages": [{"role": "user", "content": "Hi"}]},
     )
-    assert response.status_code == 504
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"]["type"] == "device_offline"
+
+
+def test_chat_without_device_uses_device_auto_reply(client: TestClient) -> None:
+    with client.websocket_connect("/ws/device?device_id=test-device", headers=device_headers()) as device:
+        assert device.receive_json()["type"] == "task_available"
+        device.send_json({"type": "auto_reply_config", "enabled": True, "content": "离线自动回复"})
+        assert device.receive_json() == {"type": "auto_reply_configured", "enabled": True}
+    response = client.post(
+        "/v1/chat/completions",
+        headers=headers(),
+        json={"model": "test-device", "messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "离线自动回复"
 
 
 def test_device_websocket_authentication_uses_apk_header(client: TestClient) -> None:
@@ -396,7 +412,7 @@ async def test_targeted_tasks_are_only_sent_to_and_claimed_by_target() -> None:
 
 
 @pytest.mark.asyncio
-async def test_targeted_task_waits_for_target_instead_of_using_another_device() -> None:
+async def test_targeted_task_fails_fast_when_target_offline_without_auto_reply() -> None:
     class FakeWebSocket:
         def __init__(self) -> None:
             self.messages: list[dict] = []
@@ -406,7 +422,6 @@ async def test_targeted_task_waits_for_target_instead_of_using_another_device() 
 
     manager = TaskManager()
     other = FakeWebSocket()
-    target = FakeWebSocket()
     await manager.connect("other-device", other)
     request = asyncio.create_task(
         manager.dispatch(
@@ -418,15 +433,20 @@ async def test_targeted_task_waits_for_target_instead_of_using_another_device() 
             1,
         )
     )
-    await asyncio.sleep(0)
+    with pytest.raises(DeviceOffline):
+        await request
     assert other.messages[-1]["tasks"] == []
-    assert not request.done()
 
-    await manager.connect("target-device", target)
-    task = target.messages[-1]["tasks"][0]
-    assert await manager.claim("target-device", target, task["task_id"]) == "claimed"
-    await manager.resolve("target-device", target, task["task_id"], {"content": "target answer"})
-    assert (await request)["content"] == "target answer"
+    await manager.configure_auto_reply("target-device", True, "target offline reply")
+    result = await manager.dispatch(
+        {
+            "model": "target-device",
+            "target_device_id": "target-device",
+            "messages": [{"role": "user", "content": "wait for target"}],
+        },
+        1,
+    )
+    assert result["content"] == "target offline reply"
 
 
 @pytest.mark.asyncio

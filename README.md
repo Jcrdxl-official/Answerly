@@ -155,7 +155,7 @@ docker compose up --build
 
 APK 会将设备 ID 放在 WebSocket 查询参数中，并在 `X-Device-Key` 请求头发送设备密钥。服务端按 ID 与密钥进行配对认证。认证失败时 APK 会停止自动重试；通知权限开启时会提示检查配置。密钥轮换后需将新密钥填入 APK 并重新连接。
 
-服务端 API Key 通过 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>` 发送。请使用管理员创建或轮换后取得的 API Key。每个 API 账号可配置多个已登记设备模型；离线设备仍会出现在模型列表，调用会等待该设备上线或达到超时，不会发送给其他 APK。未分配设备的旧 API 账号需在管理页重新勾选模型。
+服务端 API Key 通过 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>` 发送。请使用管理员创建或轮换后取得的 API Key。每个 API 账号可配置多个已登记设备模型；离线设备仍会出现在模型列表，调用时若该设备离线且未配置自动回复会立即返回 503（`device_offline`），配置了自动回复则直接返回自动回复内容，不会发送给其他 APK。未分配设备的旧 API 账号需在管理页重新勾选模型。
 
 ### 图片问答与模态声明
 
@@ -172,7 +172,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-测试覆盖模型授权、API Key 与设备密钥历史鉴权、按 `device_id` 的历史隔离与合并、设备 WebSocket 认证、密钥轮换、定向任务投递、离线排队、端到端回答和任务超时。
+测试覆盖模型授权、API Key 与设备密钥历史鉴权、按 `device_id` 的历史隔离与合并、设备 WebSocket 认证、密钥轮换、定向任务投递、离线快速失败与自动回复、端到端回答和任务超时。
 
 ## 下载
 
